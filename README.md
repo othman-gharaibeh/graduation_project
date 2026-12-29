@@ -32,6 +32,7 @@ Run the API from the project directory:
 ## Incident workflow
 
 - `POST /webhook/alertmanager` accepts firing Alertmanager alerts.
+- `GET /models` lists configured model IDs, versions, classes, and readiness.
 - `GET /incidents` lists incidents; `GET /incidents/{incident_id}` returns one.
 - `POST /webhook/approve/{incident_id}` resumes a pending incident after approval.
 - `POST /webhook/reject/{incident_id}` terminally rejects a pending incident.
@@ -51,33 +52,52 @@ approved. Decisions are recorded as tagged MLflow runs and the authenticated
 
 ## Image inference and demo console
 
-`POST /predict/image` accepts an image file in the `image` multipart field,
-loads the configured binary image classifier, and returns its predicted class
-and confidence. If confidence is below `MLOPS_CONFIDENCE_THRESHOLD` (default
-`0.7`), the API emits a firing low-confidence incident into the normal review
-workflow. Set the threshold between `0` and `1`; inference never starts
-training.
+`POST /predict/image` accepts an image file in the `image` multipart field.
+By default it uses the `fracture` model; select another configured model with
+`POST /predict/image?model_id=flowers`. The response includes `model_id`,
+`model_version`, the predicted class, confidence, and a class-probability map.
+The legacy `probability_non_fractured` field is retained for the fracture
+classifier and is `null` for other models. Unknown model IDs are rejected.
+If confidence is below that model's configured threshold, the API emits an
+incident into the normal review workflow. Inference never starts training.
 
-Every successful prediction is also recorded in the incident SQLite database
-as metadata only (model version, predicted class, probabilities, confidence,
-latency, and timestamp); image bytes are not retained. For each model version,
-the first `MLOPS_MONITORING_WINDOW_SIZE` predictions (default `50`) form the
-reference baseline. Once a further window is available, each new prediction
-updates the comparison with the latest window. The API raises a model-output
-drift incident when the class-distribution distance reaches
-`MLOPS_MONITORING_CLASS_DISTRIBUTION_THRESHOLD` (default `0.3`) or mean
-confidence drops by `MLOPS_MONITORING_CONFIDENCE_DROP_THRESHOLD` (default
-`0.15`). Drift incidents are rate-limited by
-`MLOPS_MONITORING_ALERT_COOLDOWN_SECONDS` (default `3600`). Configure
-`MLOPS_MODEL_VERSION` whenever you deploy a new model artifact so it gets a
-separate baseline.
+Every successful prediction is recorded in SQLite as metadata only (model ID
+and version, predicted class, probabilities, confidence, latency, and
+timestamp); image bytes are not retained. Monitoring and drift-alert cooldown
+state are isolated by the `(model_id, model_version)` pair. For each pair, the
+first `MLOPS_MONITORING_WINDOW_SIZE` predictions (default `50`) still form the
+prototype baseline; a further window is compared by class-distribution
+distance and mean-confidence drop. These are output-level checks, not
+image-feature drift. The model-specific confidence and drift thresholds are
+in the YAML config. The existing `MLOPS_MODEL_VERSION` setting continues to
+override the fracture model version.
 
-Use `GET /monitoring/status` with `X-API-Token` or the console's **Model
-monitoring** tab to inspect counts, windows, and drift statistics. Feed known
-good images through the deployed model first to establish the baseline. These
-checks monitor prediction-output changes; they do not measure image-feature
-drift or accuracy. Accuracy monitoring requires ground-truth labels, and
-production thresholds should be calibrated on representative data.
+Use `GET /monitoring/status?model_id=flowers` with `X-API-Token` or select a
+model in the console's **Model monitoring** tab to inspect counts, windows,
+and drift statistics. Firing alerts receive a `model_id` label; missing IDs
+mean `fracture`, while unknown IDs are rejected. The first-window baseline and
+thresholds are still prototype settings and should be calibrated on
+representative data. Accuracy monitoring requires ground-truth labels.
+
+Model definitions live in [`config/models/`](config/models/), one YAML file
+per model. Each config declares its ID, model and reference-set paths, class
+names, input size, thresholds, allowed actions, retraining method, adapter,
+embedding layer, and `keep_flagged_images` (false by default). Model IDs are
+looked up in this configured registry; they are never used to construct paths.
+The adapters implement preprocessing, prediction, and embeddings from the
+input to the configured classifier head.
+
+The non-medical `flowers` model uses TensorFlow's `flower_photos` dataset and
+an EfficientNetB0 ImageNet backbone with a five-class classifier head. Run
+`python -m scripts.train_flowers` for the approved one-time setup training run.
+It downloads the dataset and pretrained weights, retains the archive's
+`LICENSE.txt` (CC BY 2.0 attribution notice), and logs a `model_id=flowers`
+MLflow run. Data and weights are ignored by Git. The output is a candidate
+under `models/flowers/candidates/`; the configured serving path remains
+inactive until an operator manually promotes the candidate. Flowers has no
+incident-triggered retraining action. The dataset reference path is configured
+for future monitoring work; the current monitor still uses its prediction
+window baseline.
 
 Run the Streamlit operator console after starting the API:
 
@@ -94,12 +114,14 @@ for the workflow diagram and deterministic test instructions.
 
 ## Fine-tuning safety
 
-The allowlisted drift action performs real Keras Dense-layer LoRA training using
-the configured `fracture_model.keras.zip` base model and two-class image dataset.
-It writes a new candidate
-under `models/candidates/` and logs training metrics and the artifact to MLflow.
-It never overwrites or deploys the base model. Review and evaluate candidates
-before any manual promotion.
+The incident workflow pauses before remediation and accepts only a server
+configured action name after approval. It builds the execution argument list
+from the model's YAML config; no command or path from the LLM is executed. The
+fracture drift action performs Keras Dense-layer LoRA training using the
+configured `fracture_model.keras.zip` base model and two-class image dataset.
+It writes a candidate under `models/candidates/` and logs `model_id` with the
+training run. It never overwrites or deploys the base model. Review and
+evaluate candidates before any manual promotion.
 
 The provided dataset directory is named `models/test`; the training command
 uses a deterministic, per-class 80/20 split from that directory. MLflow logs
