@@ -12,3 +12,4 @@ python-multipart
 requests
 streamlit
 python-dotenv
+PyYAML>=6.0,<7

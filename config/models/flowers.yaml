@@ -1,0 +1,20 @@
+id: flowers
+model_path: models/flowers/flower_efficientnetb0.keras
+candidate_model_path: models/flowers/candidates/flower_efficientnetb0.keras
+class_names:
+  - daisy
+  - dandelion
+  - roses
+  - sunflowers
+  - tulips
+input_size: [224, 224]
+thresholds:
+  confidence: 0.7
+  class_distribution_distance: 0.3
+  confidence_drop: 0.15
+reference_set: data/flower_photos
+allowed_actions: []
+retraining_method: keras_dense_head
+keep_flagged_images: false
+adapter: efficientnet_b0
+embedding_layer: flower_classifier

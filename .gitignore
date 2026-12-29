@@ -7,5 +7,11 @@ mlruns/
 mlartifacts/
 incidents.db
 checkpoints.db
+*.db-wal
+*.db-shm
 models/candidates/
+models/flowers/
+data/flower_photos/*
+!data/flower_photos/LICENSE.txt
+.migration-backups/
 .test-runtime/

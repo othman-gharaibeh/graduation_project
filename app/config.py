@@ -8,6 +8,10 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
 MODEL_DIRECTORY = Path(os.getenv("MLOPS_MODEL_DIRECTORY", BASE_DIR / "models"))
+MODEL_CONFIG_DIRECTORY = Path(
+    os.getenv("MLOPS_MODEL_CONFIG_DIRECTORY", BASE_DIR / "config" / "models")
+)
+DEFAULT_MODEL_ID = "fracture"
 LORA_SCRIPT = Path(os.getenv("MLOPS_LORA_SCRIPT", BASE_DIR / "lora_finetune.py"))
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.1")
 MLFLOW_TRACKING_URI = os.getenv(
