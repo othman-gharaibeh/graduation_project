@@ -1,0 +1,49 @@
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
+
+MODEL_DIRECTORY = Path(os.getenv("MLOPS_MODEL_DIRECTORY", BASE_DIR / "models"))
+LORA_SCRIPT = Path(os.getenv("MLOPS_LORA_SCRIPT", BASE_DIR / "lora_finetune.py"))
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.1")
+MLFLOW_TRACKING_URI = os.getenv(
+    "MLFLOW_TRACKING_URI",
+    f"sqlite:///{(BASE_DIR / 'mlflow.db').as_posix()}",
+)
+MLFLOW_ARTIFACT_DIRECTORY = Path(
+    os.getenv("MLFLOW_ARTIFACT_DIRECTORY", BASE_DIR / "mlartifacts" / "local_runs")
+)
+MLFLOW_EXPERIMENT_NAME = "Agentic_MLOps_Remediation_Local"
+INCIDENT_DATABASE = Path(os.getenv("MLOPS_INCIDENT_DATABASE", BASE_DIR / "incidents.db"))
+CHECKPOINT_DATABASE = Path(os.getenv("MLOPS_CHECKPOINT_DATABASE", BASE_DIR / "checkpoints.db"))
+CONFIDENCE_THRESHOLD = float(os.getenv("MLOPS_CONFIDENCE_THRESHOLD", "0.7"))
+APPROVAL_API_TOKEN = os.getenv("MLOPS_API_TOKEN")
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+TRAINING_DATA_DIRECTORY = Path(
+    os.getenv("MLOPS_TRAINING_DATA_DIRECTORY", MODEL_DIRECTORY / "test")
+)
+BASE_MODEL_PATH = Path(
+    os.getenv("MLOPS_BASE_MODEL", MODEL_DIRECTORY / "fracture_model.keras.zip")
+)
+MODEL_VERSION = os.getenv("MLOPS_MODEL_VERSION", BASE_MODEL_PATH.name)
+MONITORING_WINDOW_SIZE = int(os.getenv("MLOPS_MONITORING_WINDOW_SIZE", "50"))
+MONITORING_CLASS_DISTRIBUTION_THRESHOLD = float(
+    os.getenv("MLOPS_MONITORING_CLASS_DISTRIBUTION_THRESHOLD", "0.3")
+)
+MONITORING_CONFIDENCE_DROP_THRESHOLD = float(
+    os.getenv("MLOPS_MONITORING_CONFIDENCE_DROP_THRESHOLD", "0.15")
+)
+MONITORING_ALERT_COOLDOWN_SECONDS = int(
+    os.getenv("MLOPS_MONITORING_ALERT_COOLDOWN_SECONDS", "3600")
+)
+CANDIDATE_MODEL_DIRECTORY = Path(
+    os.getenv("MLOPS_CANDIDATE_MODEL_DIRECTORY", MODEL_DIRECTORY / "candidates")
+)
+TRAINING_EPOCHS = int(os.getenv("MLOPS_TRAINING_EPOCHS", "3"))
+TRAINING_BATCH_SIZE = int(os.getenv("MLOPS_TRAINING_BATCH_SIZE", "16"))
+LORA_RANK = int(os.getenv("MLOPS_LORA_RANK", "8"))
+

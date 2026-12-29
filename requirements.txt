@@ -1,0 +1,14 @@
+fastapi
+h5py
+tensorflow>=2.18,<2.19
+langchain-core
+langchain-ollama
+langgraph
+langgraph-checkpoint-sqlite
+pydantic
+uvicorn
+mlflow
+python-multipart
+requests
+streamlit
+python-dotenv

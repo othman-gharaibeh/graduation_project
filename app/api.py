@@ -1,0 +1,453 @@
+import asyncio
+import hmac
+import json
+import logging
+import time
+import urllib.error
+import urllib.request
+import uuid
+from contextlib import asynccontextmanager
+from typing import Optional
+
+from fastapi import (
+    BackgroundTasks,
+    FastAPI,
+    File,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+
+from app.config import (
+    APPROVAL_API_TOKEN,
+    CONFIDENCE_THRESHOLD,
+    INCIDENT_DATABASE,
+    MLFLOW_TRACKING_URI,
+    MODEL_VERSION,
+    MONITORING_ALERT_COOLDOWN_SECONDS,
+    MONITORING_CLASS_DISTRIBUTION_THRESHOLD,
+    MONITORING_CONFIDENCE_DROP_THRESHOLD,
+    MONITORING_WINDOW_SIZE,
+    OLLAMA_BASE_URL,
+    OLLAMA_MODEL,
+)
+from app.incidents import IncidentStore
+from app.inference import predict_image
+from app.mlflow_events import list_mlflow_runs, log_incident_event
+from app.monitoring import PredictionMonitor
+from app.workflow import mlops_graph
+
+
+incident_store = IncidentStore(INCIDENT_DATABASE)
+prediction_monitor = PredictionMonitor(
+    INCIDENT_DATABASE,
+    window_size=MONITORING_WINDOW_SIZE,
+    class_distribution_threshold=MONITORING_CLASS_DISTRIBUTION_THRESHOLD,
+    confidence_drop_threshold=MONITORING_CONFIDENCE_DROP_THRESHOLD,
+)
+logger = logging.getLogger(__name__)
+
+
+def _check_service(url: str) -> dict:
+    request = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=2) as response:
+            return {"status": "ok", "http_status": response.status}
+    except (urllib.error.URLError, TimeoutError) as exc:
+        return {"status": "unavailable", "error": str(exc)}
+
+
+def _service_url(base_url: str, path: str) -> str:
+    return f"{base_url.rstrip('/')}/{path.lstrip('/')}"
+
+
+def _check_ollama() -> dict:
+    request = urllib.request.Request(_service_url(OLLAMA_BASE_URL, "/api/tags"))
+    try:
+        with urllib.request.urlopen(request, timeout=2) as response:
+            body = json.loads(response.read())
+        available_models = [
+            item.get("name", "")
+            for item in body.get("models", [])
+            if isinstance(item, dict)
+        ]
+        model_loaded = any(
+            name == OLLAMA_MODEL or name.split(":", 1)[0] == OLLAMA_MODEL.split(":", 1)[0]
+            for name in available_models
+        )
+        return {
+            "status": "ok" if model_loaded else "unavailable",
+            "model": OLLAMA_MODEL,
+            "available_models": available_models,
+        }
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        return {"status": "unavailable", "model": OLLAMA_MODEL, "error": str(exc)}
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    recovery_task = None
+    try:
+        pending = incident_store.list_by_status(("processing", "approved"))
+        if pending:
+            async def recover_pending() -> None:
+                for incident in pending:
+                    try:
+                        await asyncio.to_thread(_recover_incident_sync, incident)
+                    except Exception:
+                        logger.exception(
+                            "Failed to recover incident %s",
+                            incident["incident_id"],
+                        )
+
+            recovery_task = asyncio.create_task(recover_pending())
+        yield
+    finally:
+        if recovery_task is not None:
+            await recovery_task
+        mlops_graph.checkpointer.conn.close()
+
+
+def _recover_incident_sync(incident: dict) -> None:
+    incident_id = incident["incident_id"]
+    config = {"configurable": {"thread_id": incident_id}}
+    if incident["status"] == "approved":
+        resume_langgraph(incident_id)
+        return
+    snapshot = mlops_graph.get_state(config)
+    if snapshot.next and "remediation" in snapshot.next:
+        incident_store.update(incident_id, "awaiting_approval", snapshot.values)
+        return
+    if not snapshot.next and snapshot.values:
+        incident_store.update(
+            incident_id,
+            snapshot.values.get("current_status", "processing_failed"),
+            snapshot.values,
+        )
+        return
+    trigger_langgraph(incident_id, incident["alert_payload"], incident["state"])
+
+
+app = FastAPI(title="Agentic MLOps Webhook", lifespan=lifespan)
+
+
+if not 0 <= CONFIDENCE_THRESHOLD <= 1:
+    raise ValueError("MLOPS_CONFIDENCE_THRESHOLD must be between 0 and 1")
+
+
+def initial_incident_state(incident_id: str, payload: dict) -> dict:
+    return {
+        "incident_id": incident_id,
+        "alert_payload": payload,
+        "incident_type": None,
+        "severity": "unknown",
+        "root_cause": None,
+        "remediation_plan": None,
+        "deployment_approved": False,
+        "current_status": "ingested",
+    }
+
+
+def trigger_langgraph(
+    incident_id: str,
+    payload: dict,
+    initial_state: Optional[dict] = None,
+) -> None:
+    config = {"configurable": {"thread_id": incident_id}}
+    try:
+        snapshot = mlops_graph.get_state(config)
+        if snapshot.values:
+            state = mlops_graph.invoke(None, config=config)
+        else:
+            state = mlops_graph.invoke(
+                initial_state or initial_incident_state(incident_id, payload),
+                config=config,
+            )
+        incident_store.update(
+            incident_id,
+            "awaiting_approval",
+            state,
+        )
+    except Exception as exc:
+        incident_store.update(
+            incident_id,
+            "processing_failed",
+            {"error": str(exc)},
+        )
+        raise
+
+
+def resume_langgraph(incident_id: str) -> None:
+    config = {"configurable": {"thread_id": incident_id}}
+    try:
+        state = mlops_graph.invoke(None, config=config)
+        status = state.get("current_status", "resolved")
+        incident_store.update(incident_id, status, state)
+    except Exception as exc:
+        incident_store.update(
+            incident_id,
+            "remediation_failed",
+            {"error": str(exc)},
+        )
+        raise
+
+
+@app.post("/webhook/alertmanager")
+async def alertmanager_webhook(request: Request, background_tasks: BackgroundTasks):
+    payload = await request.json()
+    alerts = payload.get("alerts", [])
+    incidents = []
+    for alert in alerts:
+        if alert.get("status") == "firing":
+            incident_id = str(uuid.uuid4())
+            incidents.append(incident_id)
+            state = initial_incident_state(incident_id, alert)
+            incident_store.create(incident_id, alert, state)
+            background_tasks.add_task(trigger_langgraph, incident_id, alert)
+    return {"status": "Alerts acknowledged", "incident_ids": incidents}
+
+
+def require_api_token(token: Optional[str]) -> None:
+    if not APPROVAL_API_TOKEN:
+        raise HTTPException(
+            status_code=503,
+            detail="Incident API is disabled until MLOPS_API_TOKEN is configured",
+        )
+    if token is None or not hmac.compare_digest(
+        token.encode("utf-8"),
+        APPROVAL_API_TOKEN.encode("utf-8"),
+    ):
+        raise HTTPException(status_code=401, detail="Invalid or missing API token")
+
+
+@app.post("/webhook/approve/{incident_id}")
+async def approve_remediation(
+    incident_id: str,
+    background_tasks: BackgroundTasks,
+    x_api_token: Optional[str] = Header(default=None),
+):
+    require_api_token(x_api_token)
+    incident = incident_store.get(incident_id)
+    if incident is None:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    if not incident_store.claim_approval(incident_id):
+        incident = incident_store.get(incident_id)
+        status = incident["status"] if incident else "not found"
+        raise HTTPException(
+            status_code=409,
+            detail=f"Incident cannot be approved from status '{status}'",
+        )
+    incident = incident_store.get(incident_id)
+    mlflow_run_id = _record_incident_decision(incident, "incident_approved", "approved")
+    background_tasks.add_task(resume_langgraph, incident_id)
+    return {
+        "status": "Remediation approved",
+        "incident_id": incident_id,
+        "mlflow_run_id": mlflow_run_id,
+    }
+
+
+@app.post("/webhook/reject/{incident_id}")
+async def reject_remediation(
+    incident_id: str,
+    x_api_token: Optional[str] = Header(default=None),
+):
+    require_api_token(x_api_token)
+    incident = incident_store.get(incident_id)
+    if incident is None:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    if not incident_store.claim_rejection(incident_id):
+        incident = incident_store.get(incident_id)
+        status = incident["status"] if incident else "not found"
+        raise HTTPException(
+            status_code=409,
+            detail=f"Incident cannot be rejected from status '{status}'",
+        )
+    incident = incident_store.get(incident_id)
+    mlflow_run_id = _record_incident_decision(incident, "incident_rejected", "rejected")
+    return {
+        "status": "Remediation rejected",
+        "incident_id": incident_id,
+        "mlflow_run_id": mlflow_run_id,
+    }
+
+
+def _record_incident_decision(
+    incident: Optional[dict],
+    event_type: str,
+    status: str,
+) -> Optional[str]:
+    if incident is None:
+        return None
+    try:
+        return log_incident_event(
+            incident["incident_id"],
+            event_type,
+            incident["state"].get("incident_type", ""),
+            status,
+        )
+    except Exception:
+        logger.exception("Could not record incident decision in MLflow")
+        return None
+
+
+@app.get("/mlflow/runs")
+async def get_mlflow_runs(
+    limit: int = Query(default=100, ge=1, le=500),
+    x_api_token: Optional[str] = Header(default=None),
+):
+    require_api_token(x_api_token)
+    try:
+        return {"runs": list_mlflow_runs(limit)}
+    except Exception as exc:
+        logger.exception("Could not list MLflow runs")
+        raise HTTPException(
+            status_code=503,
+            detail="MLflow run listing is unavailable",
+        ) from exc
+
+
+@app.post("/predict/image")
+async def infer_image(
+    background_tasks: BackgroundTasks,
+    image: UploadFile = File(...),
+):
+    image_bytes = await image.read()
+    if not image_bytes:
+        raise HTTPException(status_code=400, detail="Image upload is empty")
+    started_at = time.perf_counter()
+    try:
+        probability_non_fractured = await asyncio.to_thread(predict_image, image_bytes)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Could not infer image: {exc}") from exc
+
+    probability_fractured = 1 - probability_non_fractured
+    label = "Non-Fractured" if probability_non_fractured >= 0.5 else "Fractured"
+    confidence = max(probability_non_fractured, probability_fractured)
+    monitoring_status = prediction_monitor.record_prediction(
+        model_version=MODEL_VERSION,
+        predicted_class=label,
+        confidence=confidence,
+        probability_non_fractured=probability_non_fractured,
+        latency_ms=(time.perf_counter() - started_at) * 1000,
+    )
+    incident_id = None
+    low_confidence = confidence < CONFIDENCE_THRESHOLD
+    drift_alert = (
+        monitoring_status["drift_detected"]
+        and prediction_monitor.claim_drift_alert(
+            MODEL_VERSION,
+            MONITORING_ALERT_COOLDOWN_SECONDS,
+        )
+    )
+    if low_confidence or drift_alert:
+        incident_id = str(uuid.uuid4())
+        alert_name = (
+            "model_output_drift"
+            if drift_alert
+            else "low_image_confidence"
+        )
+        reasons = monitoring_status["drift_reasons"]
+        alert = {
+            "status": "firing",
+            "labels": {
+                "alertname": alert_name,
+                "severity": "warning",
+                "model": MODEL_VERSION,
+                "predicted_class": label,
+            },
+            "annotations": {
+                "summary": (
+                    "Image classifier output drift detected"
+                    if drift_alert
+                    else "Image classifier confidence is below the configured threshold"
+                ),
+                "confidence": confidence,
+                "confidence_threshold": CONFIDENCE_THRESHOLD,
+                "probability_non_fractured": probability_non_fractured,
+                "monitoring_status": monitoring_status["status"],
+                "drift_detected": monitoring_status["drift_detected"],
+                "drift_reasons": reasons,
+                "class_distribution_distance": monitoring_status[
+                    "class_distribution_distance"
+                ],
+                "confidence_drop": monitoring_status["confidence_drop"],
+            },
+        }
+        state = initial_incident_state(incident_id, alert)
+        incident_store.create(incident_id, alert, state)
+        background_tasks.add_task(trigger_langgraph, incident_id, alert)
+
+    return {
+        "predicted_class": label,
+        "confidence": confidence,
+        "probability_non_fractured": probability_non_fractured,
+        "confidence_threshold": CONFIDENCE_THRESHOLD,
+        "incident_id": incident_id,
+        "incident_emitted": incident_id is not None,
+        "monitoring": monitoring_status,
+    }
+
+
+@app.get("/monitoring/status")
+async def get_monitoring_status(
+    x_api_token: Optional[str] = Header(default=None),
+):
+    require_api_token(x_api_token)
+    return prediction_monitor.get_status(MODEL_VERSION)
+
+
+@app.get("/incidents")
+async def list_incidents(
+    limit: int = Query(default=100, ge=1, le=1000),
+    x_api_token: Optional[str] = Header(default=None),
+):
+    require_api_token(x_api_token)
+    return {"incidents": incident_store.list_all(limit)}
+
+
+@app.get("/incidents/{incident_id}")
+async def get_incident(
+    incident_id: str,
+    x_api_token: Optional[str] = Header(default=None),
+):
+    require_api_token(x_api_token)
+    incident = incident_store.get(incident_id)
+    if incident is None:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    return incident
+
+
+@app.get("/health/live")
+async def liveness():
+    return {"status": "ok"}
+
+
+@app.get("/health/ready")
+def readiness():
+    ollama = _check_ollama()
+    mlflow_status = "ok"
+    if MLFLOW_TRACKING_URI.startswith(("http://", "https://")):
+        mlflow = _check_service(_service_url(MLFLOW_TRACKING_URI, "/health"))
+        mlflow_status = mlflow["status"]
+    elif MLFLOW_TRACKING_URI.startswith(("sqlite:", "file:")):
+        mlflow = {"status": "local"}
+    else:
+        mlflow = {"status": "unverified"}
+        mlflow_status = "unverified"
+    checks = {"ollama": ollama, "mlflow": mlflow}
+    ready = ollama["status"] == "ok" and mlflow_status == "ok"
+    return_status = 200 if ready else 503
+    from fastapi.responses import JSONResponse
+
+    return JSONResponse(
+        status_code=return_status,
+        content={"status": "ready" if ready else "not_ready", "checks": checks},
+    )
