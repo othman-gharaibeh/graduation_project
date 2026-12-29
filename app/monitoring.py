@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from collections import Counter
 from contextlib import closing
@@ -5,6 +6,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
 from typing import Any
+
+from app.config import DEFAULT_MODEL_ID
 
 
 def _utc_now() -> datetime:
@@ -41,34 +44,104 @@ class PredictionMonitor:
 
     def _initialize(self) -> None:
         with self._lock, closing(self._connect()) as connection:
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS prediction_events (
-                    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    model_version TEXT NOT NULL,
-                    predicted_class TEXT NOT NULL,
-                    confidence REAL NOT NULL,
-                    probability_non_fractured REAL NOT NULL,
-                    latency_ms REAL NOT NULL,
-                    recorded_at TEXT NOT NULL
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS prediction_events (
+                        event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        model_version TEXT NOT NULL,
+                        predicted_class TEXT NOT NULL,
+                        confidence REAL NOT NULL,
+                        probability_non_fractured REAL NOT NULL,
+                        latency_ms REAL NOT NULL,
+                        recorded_at TEXT NOT NULL,
+                        model_id TEXT NOT NULL DEFAULT '{DEFAULT_MODEL_ID}',
+                        probabilities_json TEXT NOT NULL DEFAULT '{{}}'
+                    )
+                    """
                 )
-                """
-            )
-            connection.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_prediction_events_model_version
-                ON prediction_events (model_version, event_id)
-                """
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS monitoring_alert_state (
-                    model_version TEXT PRIMARY KEY,
-                    last_alert_at TEXT NOT NULL
+                columns = {
+                    row["name"]
+                    for row in connection.execute(
+                        "PRAGMA table_info(prediction_events)"
+                    )
+                }
+                if "model_id" not in columns:
+                    connection.execute(
+                        "ALTER TABLE prediction_events ADD COLUMN model_id TEXT "
+                        f"NOT NULL DEFAULT '{DEFAULT_MODEL_ID}'"
+                    )
+                if "probabilities_json" not in columns:
+                    connection.execute(
+                        "ALTER TABLE prediction_events ADD COLUMN "
+                        "probabilities_json TEXT NOT NULL DEFAULT '{}'"
+                    )
+                connection.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_prediction_events_model_identity
+                    ON prediction_events (model_id, model_version, event_id)
+                    """
                 )
-                """
+
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS monitoring_alert_state (
+                        model_id TEXT NOT NULL,
+                        model_version TEXT NOT NULL,
+                        last_alert_at TEXT NOT NULL,
+                        PRIMARY KEY (model_id, model_version)
+                    )
+                    """
+                )
+                self._migrate_alert_state(connection)
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
+    @staticmethod
+    def _migrate_alert_state(connection: sqlite3.Connection) -> None:
+        columns = {
+            row["name"]: row["pk"]
+            for row in connection.execute(
+                "PRAGMA table_info(monitoring_alert_state)"
             )
-            connection.commit()
+        }
+        primary_key = {name for name, position in columns.items() if position}
+        if primary_key == {"model_id", "model_version"}:
+            return
+
+        rows = connection.execute("SELECT * FROM monitoring_alert_state").fetchall()
+        connection.execute(
+            """
+            CREATE TABLE monitoring_alert_state_migrating (
+                model_id TEXT NOT NULL,
+                model_version TEXT NOT NULL,
+                last_alert_at TEXT NOT NULL,
+                PRIMARY KEY (model_id, model_version)
+            )
+            """
+        )
+        for row in rows:
+            model_id = (
+                row["model_id"]
+                if "model_id" in row.keys() and row["model_id"]
+                else DEFAULT_MODEL_ID
+            )
+            connection.execute(
+                """
+                INSERT INTO monitoring_alert_state_migrating
+                    (model_id, model_version, last_alert_at)
+                VALUES (?, ?, ?)
+                """,
+                (model_id, row["model_version"], row["last_alert_at"]),
+            )
+        connection.execute("DROP TABLE monitoring_alert_state")
+        connection.execute(
+            "ALTER TABLE monitoring_alert_state_migrating "
+            "RENAME TO monitoring_alert_state"
+        )
 
     def record_prediction(
         self,
@@ -77,14 +150,30 @@ class PredictionMonitor:
         confidence: float,
         probability_non_fractured: float,
         latency_ms: float,
+        model_id: str = DEFAULT_MODEL_ID,
+        window_size: int | None = None,
+        class_distribution_threshold: float | None = None,
+        confidence_drop_threshold: float | None = None,
+        probabilities: dict[str, float] | None = None,
     ) -> dict[str, Any]:
+        effective_window_size = self.window_size if window_size is None else window_size
+        self._validate_parameters(
+            effective_window_size,
+            class_distribution_threshold
+            if class_distribution_threshold is not None
+            else self.class_distribution_threshold,
+            confidence_drop_threshold
+            if confidence_drop_threshold is not None
+            else self.confidence_drop_threshold,
+        )
         with self._lock, closing(self._connect()) as connection:
             connection.execute(
                 """
                 INSERT INTO prediction_events (
                     model_version, predicted_class, confidence,
-                    probability_non_fractured, latency_ms, recorded_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    probability_non_fractured, latency_ms, recorded_at, model_id,
+                    probabilities_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     model_version,
@@ -93,16 +182,54 @@ class PredictionMonitor:
                     probability_non_fractured,
                     latency_ms,
                     _utc_now().isoformat(),
+                    model_id,
+                    json.dumps(probabilities or {}),
                 ),
             )
             connection.commit()
-            return self._snapshot(connection, model_version)
+            return self._snapshot(
+                connection,
+                model_version,
+                model_id,
+                effective_window_size,
+                class_distribution_threshold,
+                confidence_drop_threshold,
+            )
 
-    def get_status(self, model_version: str) -> dict[str, Any]:
+    def get_status(
+        self,
+        model_version: str,
+        model_id: str = DEFAULT_MODEL_ID,
+        window_size: int | None = None,
+        class_distribution_threshold: float | None = None,
+        confidence_drop_threshold: float | None = None,
+    ) -> dict[str, Any]:
+        effective_window_size = self.window_size if window_size is None else window_size
+        self._validate_parameters(
+            effective_window_size,
+            class_distribution_threshold
+            if class_distribution_threshold is not None
+            else self.class_distribution_threshold,
+            confidence_drop_threshold
+            if confidence_drop_threshold is not None
+            else self.confidence_drop_threshold,
+        )
         with self._lock, closing(self._connect()) as connection:
-            return self._snapshot(connection, model_version)
+            return self._snapshot(
+                connection,
+                model_version,
+                model_id,
+                effective_window_size,
+                class_distribution_threshold,
+                confidence_drop_threshold,
+            )
 
-    def claim_drift_alert(self, model_version: str, cooldown_seconds: int) -> bool:
+    def claim_drift_alert(
+        self,
+        model_version: str,
+        cooldown_seconds: int,
+        model_id: str = DEFAULT_MODEL_ID,
+    ) -> bool:
         if cooldown_seconds < 0:
             raise ValueError("Monitoring alert cooldown cannot be negative")
         now = _utc_now()
@@ -112,9 +239,9 @@ class PredictionMonitor:
                 """
                 SELECT last_alert_at
                 FROM monitoring_alert_state
-                WHERE model_version = ?
+                WHERE model_id = ? AND model_version = ?
                 """,
-                (model_version,),
+                (model_id, model_version),
             ).fetchone()
             if row is not None:
                 last_alert = datetime.fromisoformat(row["last_alert_at"])
@@ -124,12 +251,13 @@ class PredictionMonitor:
 
             connection.execute(
                 """
-                INSERT INTO monitoring_alert_state (model_version, last_alert_at)
-                VALUES (?, ?)
-                ON CONFLICT(model_version)
+                INSERT INTO monitoring_alert_state
+                    (model_id, model_version, last_alert_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(model_id, model_version)
                 DO UPDATE SET last_alert_at = excluded.last_alert_at
                 """,
-                (model_version, now.isoformat()),
+                (model_id, model_version, now.isoformat()),
             )
             connection.commit()
             return True
@@ -138,34 +266,41 @@ class PredictionMonitor:
         self,
         connection: sqlite3.Connection,
         model_version: str,
+        model_id: str,
+        window_size: int,
+        class_distribution_threshold: float | None,
+        confidence_drop_threshold: float | None,
     ) -> dict[str, Any]:
         count = connection.execute(
-            "SELECT COUNT(*) FROM prediction_events WHERE model_version = ?",
-            (model_version,),
+            """
+            SELECT COUNT(*) FROM prediction_events
+            WHERE model_id = ? AND model_version = ?
+            """,
+            (model_id, model_version),
         ).fetchone()[0]
         baseline_rows = connection.execute(
             """
             SELECT predicted_class, confidence, latency_ms
             FROM prediction_events
-            WHERE model_version = ?
+            WHERE model_id = ? AND model_version = ?
             ORDER BY event_id
             LIMIT ?
             """,
-            (model_version, self.window_size),
+            (model_id, model_version, window_size),
         ).fetchall()
         current_rows = []
-        if count >= self.window_size * 2:
+        if count >= window_size * 2:
             current_rows = list(
                 reversed(
                     connection.execute(
                         """
                         SELECT predicted_class, confidence, latency_ms
                         FROM prediction_events
-                        WHERE model_version = ?
+                        WHERE model_id = ? AND model_version = ?
                         ORDER BY event_id DESC
                         LIMIT ?
                         """,
-                        (model_version, self.window_size),
+                        (model_id, model_version, window_size),
                     ).fetchall()
                 )
             )
@@ -190,34 +325,45 @@ class PredictionMonitor:
                 0.0,
                 baseline["mean_confidence"] - current["mean_confidence"],
             )
-            if class_distance >= self.class_distribution_threshold:
+            effective_class_threshold = (
+                class_distribution_threshold
+                if class_distribution_threshold is not None
+                else self.class_distribution_threshold
+            )
+            effective_confidence_threshold = (
+                confidence_drop_threshold
+                if confidence_drop_threshold is not None
+                else self.confidence_drop_threshold
+            )
+            if class_distance >= effective_class_threshold:
                 drift_reasons.append("predicted_class_distribution_shift")
-            if confidence_drop >= self.confidence_drop_threshold:
+            if confidence_drop >= effective_confidence_threshold:
                 drift_reasons.append("mean_confidence_drop")
 
         status = (
             "warming_up"
-            if count < self.window_size
+            if count < window_size
             else "collecting_comparison_window"
-            if count < self.window_size * 2
+            if count < window_size * 2
             else "monitoring"
         )
         last_alert = connection.execute(
             """
             SELECT last_alert_at
             FROM monitoring_alert_state
-            WHERE model_version = ?
+            WHERE model_id = ? AND model_version = ?
             """,
-            (model_version,),
+            (model_id, model_version),
         ).fetchone()
 
         return {
             "status": status,
+            "model_id": model_id,
             "model_version": model_version,
             "prediction_count": count,
             "baseline_size": len(baseline_rows),
             "comparison_window_size": len(current_rows),
-            "window_size": self.window_size,
+            "window_size": window_size,
             "baseline": baseline,
             "current_window": current,
             "class_distribution_distance": class_distance,
@@ -225,11 +371,32 @@ class PredictionMonitor:
             "drift_detected": bool(drift_reasons),
             "drift_reasons": drift_reasons,
             "thresholds": {
-                "class_distribution_distance": self.class_distribution_threshold,
-                "confidence_drop": self.confidence_drop_threshold,
+                "class_distribution_distance": (
+                    class_distribution_threshold
+                    if class_distribution_threshold is not None
+                    else self.class_distribution_threshold
+                ),
+                "confidence_drop": (
+                    confidence_drop_threshold
+                    if confidence_drop_threshold is not None
+                    else self.confidence_drop_threshold
+                ),
             },
             "last_drift_alert_at": last_alert["last_alert_at"] if last_alert else None,
         }
+
+    @staticmethod
+    def _validate_parameters(
+        window_size: int,
+        class_distribution_threshold: float,
+        confidence_drop_threshold: float,
+    ) -> None:
+        if window_size < 2:
+            raise ValueError("Monitoring window size must be at least 2")
+        if not 0 <= class_distribution_threshold <= 1:
+            raise ValueError("Class distribution threshold must be between 0 and 1")
+        if not 0 <= confidence_drop_threshold <= 1:
+            raise ValueError("Confidence drop threshold must be between 0 and 1")
 
     @staticmethod
     def _summarize(rows: list[sqlite3.Row]) -> dict[str, Any]:

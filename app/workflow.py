@@ -11,15 +11,15 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
 from app.config import (
-    BASE_MODEL_PATH,
     CHECKPOINT_DATABASE,
+    DEFAULT_MODEL_ID,
     LORA_SCRIPT,
-    MODEL_DIRECTORY,
     OLLAMA_BASE_URL,
     OLLAMA_MODEL,
 )
 from app.model_metadata import build_model_context
-from app.remediation import execute_allowlisted_command
+from app.model_config import model_registry
+from app.remediation import execute_allowlisted_action
 
 
 logger = logging.getLogger(__name__)
@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 class IncidentState(TypedDict):
     incident_id: str
+    model_id: str
     alert_payload: Dict[str, Any]
     incident_type: Optional[str]
     severity: str
@@ -48,7 +49,6 @@ class RootCauseExtraction(BaseModel):
 
 class RemediationPlan(BaseModel):
     action_name: str
-    execution_command: str
 
 
 llm = ChatOllama(
@@ -76,15 +76,29 @@ rca_chain = (
 
 remediation_chain = (
     ChatPromptTemplate.from_messages([
-        ("system", f"You are an expert MLOps Remediation Agent. For drift, use exactly: python lora_finetune.py --model {BASE_MODEL_PATH.name} --incident <incident_id>. For routing mismatch, provide a manual action only; the service will not execute routing restarts."),
-        ("human", "Incident: {incident_type}\nIncident ID: {incident_id}\nRoot Cause: {root_cause}\nRecommendation: {recommended_action}"),
+        ("system", "You are an MLOps remediation planner. Choose only a server-provided action name. Never generate commands, scripts, paths, or shell text. Return 'manual' when no listed action is suitable."),
+        ("human", "Incident: {incident_type}\nIncident ID: {incident_id}\nModel ID: {model_id}\nAllowed actions: {allowed_actions}\nRoot Cause: {root_cause}\nRecommendation: {recommended_action}"),
     ])
     | llm.with_structured_output(RemediationPlan)
 )
 
 
+def _model_id(state: IncidentState) -> str:
+    model_id = state.get("model_id")
+    if model_id is None:
+        labels = state.get("alert_payload", {}).get("labels", {})
+        model_id = (
+            labels.get("model_id", DEFAULT_MODEL_ID)
+            if isinstance(labels, dict)
+            else DEFAULT_MODEL_ID
+        )
+    model_registry.get(model_id)
+    return model_id
+
+
 def monitoring_agent(state: IncidentState) -> IncidentState:
     incident_id = state.get("incident_id")
+    model_id = _model_id(state)
     logger.info("Ollama request: monitoring analysis (incident=%s)", incident_id)
     result = monitoring_chain.invoke({
         "payload": json.dumps(state.get("alert_payload", {}), indent=2)
@@ -96,6 +110,7 @@ def monitoring_agent(state: IncidentState) -> IncidentState:
         result.severity,
     )
     return {
+        "model_id": model_id,
         "incident_type": result.incident_type,
         "severity": result.severity,
         "current_status": "analyzing",
@@ -105,11 +120,15 @@ def monitoring_agent(state: IncidentState) -> IncidentState:
 def root_cause_analyst(state: IncidentState) -> IncidentState:
     alert_payload = state.get("alert_payload", {})
     incident_id = state.get("incident_id")
+    model_id = _model_id(state)
     logger.info("Ollama request: root-cause analysis (incident=%s)", incident_id)
     result = rca_chain.invoke({
         "incident_type": state.get("incident_type") or "unknown",
         "alert_payload": json.dumps(alert_payload, indent=2),
-        "model_metadata": build_model_context(alert_payload, MODEL_DIRECTORY),
+        "model_metadata": build_model_context(
+            alert_payload,
+            model_registry.get(model_id).model_path.parent,
+        ),
     })
     logger.info(
         "Ollama response: root-cause analysis (incident=%s, summary=%s, recommendation=%s)",
@@ -118,6 +137,7 @@ def root_cause_analyst(state: IncidentState) -> IncidentState:
         result.recommended_action,
     )
     return {
+        "model_id": model_id,
         "root_cause": result.root_cause_summary,
         "remediation_plan": result.recommended_action,
         "current_status": "diagnosis_complete",
@@ -126,30 +146,39 @@ def root_cause_analyst(state: IncidentState) -> IncidentState:
 
 def remediation_agent(state: IncidentState) -> IncidentState:
     incident_id = state.get("incident_id")
+    model_id = _model_id(state)
+    model_config = model_registry.get(model_id)
     logger.info("Ollama request: remediation plan (incident=%s)", incident_id)
     result = remediation_chain.invoke({
         "incident_type": state.get("incident_type"),
         "incident_id": state.get("incident_id"),
+        "model_id": model_id,
+        "allowed_actions": sorted(model_config.allowed_actions),
         "root_cause": state.get("root_cause"),
         "recommended_action": state.get("remediation_plan"),
     })
     logger.info(
-        "Ollama response: remediation plan (incident=%s, action=%s, command=%s)",
+        "Ollama response: remediation plan (incident=%s, action=%s)",
         incident_id,
         result.action_name,
-        result.execution_command,
     )
     if state.get("incident_type") == "data_drift":
-        execution = execute_allowlisted_command(result.execution_command, LORA_SCRIPT)
+        execution = execute_allowlisted_action(
+            result.action_name,
+            incident_id,
+            model_config,
+            LORA_SCRIPT,
+        )
         if execution.stdout:
-            print(execution.stdout)
+            logger.info("Remediation stdout (incident=%s): %s", incident_id, execution.stdout)
         if execution.stderr:
-            print(execution.stderr)
+            logger.error("Remediation stderr (incident=%s): %s", incident_id, execution.stderr)
         status = execution.status
     else:
         status = "manual_action_required"
     return {
-        "remediation_plan": result.execution_command,
+        "model_id": model_id,
+        "remediation_plan": result.action_name,
         "current_status": status,
     }
 

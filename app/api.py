@@ -7,7 +7,7 @@ import urllib.error
 import urllib.request
 import uuid
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import (
     BackgroundTasks,
@@ -28,6 +28,7 @@ logging.basicConfig(
 from app.config import (
     APPROVAL_API_TOKEN,
     CONFIDENCE_THRESHOLD,
+    DEFAULT_MODEL_ID,
     INCIDENT_DATABASE,
     MLFLOW_TRACKING_URI,
     MODEL_VERSION,
@@ -39,8 +40,9 @@ from app.config import (
     OLLAMA_MODEL,
 )
 from app.incidents import IncidentStore
-from app.inference import predict_image
+from app.inference import predict_image_for_model
 from app.mlflow_events import list_mlflow_runs, log_incident_event
+from app.model_config import UnknownModelError, model_registry
 from app.monitoring import PredictionMonitor
 from app.workflow import mlops_graph
 
@@ -122,6 +124,8 @@ def _recover_incident_sync(incident: dict) -> None:
         resume_langgraph(incident_id)
         return
     snapshot = mlops_graph.get_state(config)
+    if snapshot.values:
+        ensure_checkpoint_model_id(incident_id, snapshot.values)
     if snapshot.next and "remediation" in snapshot.next:
         incident_store.update(incident_id, "awaiting_approval", snapshot.values)
         return
@@ -143,8 +147,13 @@ if not 0 <= CONFIDENCE_THRESHOLD <= 1:
 
 
 def initial_incident_state(incident_id: str, payload: dict) -> dict:
+    labels = payload.setdefault("labels", {})
+    if not isinstance(labels, dict):
+        raise ValueError("Alert labels must be an object")
+    model_id = labels.setdefault("model_id", DEFAULT_MODEL_ID)
     return {
         "incident_id": incident_id,
+        "model_id": model_id,
         "alert_payload": payload,
         "incident_type": None,
         "severity": "unknown",
@@ -164,10 +173,20 @@ def trigger_langgraph(
     try:
         snapshot = mlops_graph.get_state(config)
         if snapshot.values:
+            ensure_checkpoint_model_id(incident_id, snapshot.values)
             state = mlops_graph.invoke(None, config=config)
         else:
+            state = initial_state or initial_incident_state(incident_id, payload)
+            model_id = state.get("model_id", DEFAULT_MODEL_ID)
+            try:
+                model_registry.get(model_id)
+            except UnknownModelError as exc:
+                raise ValueError(
+                    f"Incident '{incident_id}' references unknown model '{model_id}'"
+                ) from exc
+            state["model_id"] = model_id
             state = mlops_graph.invoke(
-                initial_state or initial_incident_state(incident_id, payload),
+                state,
                 config=config,
             )
         incident_store.update(
@@ -187,6 +206,9 @@ def trigger_langgraph(
 def resume_langgraph(incident_id: str) -> None:
     config = {"configurable": {"thread_id": incident_id}}
     try:
+        snapshot = mlops_graph.get_state(config)
+        if snapshot.values:
+            ensure_checkpoint_model_id(incident_id, snapshot.values)
         state = mlops_graph.invoke(None, config=config)
         status = state.get("current_status", "resolved")
         incident_store.update(incident_id, status, state)
@@ -199,18 +221,78 @@ def resume_langgraph(incident_id: str) -> None:
         raise
 
 
+def ensure_checkpoint_model_id(
+    incident_id: str,
+    state: dict,
+    graph: Any = None,
+) -> str:
+    checkpoint_graph = graph or mlops_graph
+    model_id = state.get("model_id")
+    if model_id is None:
+        model_id = DEFAULT_MODEL_ID
+        config = {"configurable": {"thread_id": incident_id}}
+        snapshot = checkpoint_graph.get_state(config)
+        if not snapshot.next:
+            state["model_id"] = model_id
+            return model_id
+        previous_node_by_next = {
+            "monitoring": "__start__",
+            "root_cause": "monitoring",
+            "remediation": "root_cause",
+        }
+        if len(snapshot.next) != 1 or snapshot.next[0] not in previous_node_by_next:
+            raise RuntimeError(
+                f"Cannot safely add model_id to checkpoint for incident '{incident_id}'"
+            )
+        checkpoint_graph.update_state(
+            config,
+            {"model_id": model_id},
+            as_node=previous_node_by_next[snapshot.next[0]],
+        )
+    try:
+        model_registry.get(model_id)
+    except UnknownModelError as exc:
+        raise ValueError(
+            f"Checkpoint for incident '{incident_id}' references unknown model "
+            f"'{model_id}'"
+        ) from exc
+    return model_id
+
+
 @app.post("/webhook/alertmanager")
 async def alertmanager_webhook(request: Request, background_tasks: BackgroundTasks):
     payload = await request.json()
-    alerts = payload.get("alerts", [])
-    incidents = []
+    if not isinstance(payload, dict) or not isinstance(payload.get("alerts"), list):
+        raise HTTPException(status_code=422, detail="Alert payload must contain an alerts list")
+    alerts = payload["alerts"]
+    prepared_alerts = []
     for alert in alerts:
-        if alert.get("status") == "firing":
-            incident_id = str(uuid.uuid4())
-            incidents.append(incident_id)
-            state = initial_incident_state(incident_id, alert)
-            incident_store.create(incident_id, alert, state)
-            background_tasks.add_task(trigger_langgraph, incident_id, alert)
+        if not isinstance(alert, dict):
+            raise HTTPException(status_code=422, detail="Each alert must be an object")
+        if alert.get("status") != "firing":
+            continue
+        labels = alert.get("labels", {})
+        if not isinstance(labels, dict):
+            raise HTTPException(status_code=422, detail="Alert labels must be an object")
+        model_id = labels.get("model_id", DEFAULT_MODEL_ID)
+        if not isinstance(model_id, str):
+            raise HTTPException(status_code=422, detail="Alert model_id must be a string")
+        try:
+            model_registry.get(model_id)
+        except UnknownModelError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        normalized_alert = dict(alert)
+        normalized_alert["labels"] = dict(labels)
+        normalized_alert["labels"]["model_id"] = model_id
+        prepared_alerts.append((normalized_alert, model_id))
+
+    incidents = []
+    for alert, model_id in prepared_alerts:
+        incident_id = str(uuid.uuid4())
+        incidents.append(incident_id)
+        state = initial_incident_state(incident_id, alert)
+        incident_store.create(incident_id, alert, state, model_id=model_id)
+        background_tasks.add_task(trigger_langgraph, incident_id, alert, state)
     return {"status": "Alerts acknowledged", "incident_ids": incidents}
 
 
@@ -292,6 +374,7 @@ def _record_incident_decision(
             event_type,
             incident["state"].get("incident_type", ""),
             status,
+            model_id=incident["model_id"],
         )
     except Exception:
         logger.exception("Could not record incident decision in MLflow")
@@ -314,37 +397,93 @@ async def get_mlflow_runs(
         ) from exc
 
 
+@app.get("/models")
+async def get_models():
+    return {
+        "models": [
+            {
+                "model_id": config.id,
+                "model_version": (
+                    MODEL_VERSION
+                    if config.id == DEFAULT_MODEL_ID
+                    else config.model_path.name
+                ),
+                "class_names": list(config.class_names),
+                "ready": config.model_path.is_file(),
+                "candidate_available": (
+                    config.candidate_model_path is not None
+                    and config.candidate_model_path.is_file()
+                ),
+            }
+            for config in model_registry.all()
+        ]
+    }
+
+
 @app.post("/predict/image")
 async def infer_image(
     background_tasks: BackgroundTasks,
     image: UploadFile = File(...),
+    model_id: str = Query(default=DEFAULT_MODEL_ID),
 ):
+    try:
+        model_config = model_registry.get(model_id)
+    except UnknownModelError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not model_config.model_path.is_file():
+        raise HTTPException(
+            status_code=503,
+            detail=f"Model '{model_id}' is configured but its model file is unavailable",
+        )
     image_bytes = await image.read()
     if not image_bytes:
         raise HTTPException(status_code=400, detail="Image upload is empty")
     started_at = time.perf_counter()
     try:
-        probability_non_fractured = await asyncio.to_thread(predict_image, image_bytes)
+        class_probabilities = await asyncio.to_thread(
+            predict_image_for_model,
+            image_bytes,
+            model_id,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=f"Could not infer image: {exc}") from exc
 
-    probability_fractured = 1 - probability_non_fractured
-    label = "Non-Fractured" if probability_non_fractured >= 0.5 else "Fractured"
-    confidence = max(probability_non_fractured, probability_fractured)
+    label = max(class_probabilities, key=class_probabilities.__getitem__)
+    confidence = class_probabilities[label]
+    probability_non_fractured = class_probabilities.get("Non-Fractured")
+    model_version = (
+        MODEL_VERSION if model_id == DEFAULT_MODEL_ID else model_config.model_path.name
+    )
+    thresholds = model_config.thresholds
     monitoring_status = prediction_monitor.record_prediction(
-        model_version=MODEL_VERSION,
+        model_id=model_id,
+        model_version=model_version,
         predicted_class=label,
         confidence=confidence,
-        probability_non_fractured=probability_non_fractured,
+        probability_non_fractured=(
+            probability_non_fractured if probability_non_fractured is not None else 0.0
+        ),
         latency_ms=(time.perf_counter() - started_at) * 1000,
+        window_size=prediction_monitor.window_size,
+        class_distribution_threshold=thresholds.get(
+            "class_distribution_distance",
+            MONITORING_CLASS_DISTRIBUTION_THRESHOLD,
+        ),
+        confidence_drop_threshold=thresholds.get(
+            "confidence_drop",
+            MONITORING_CONFIDENCE_DROP_THRESHOLD,
+        ),
+        probabilities=class_probabilities,
     )
     incident_id = None
-    low_confidence = confidence < CONFIDENCE_THRESHOLD
+    confidence_threshold = thresholds["confidence"]
+    low_confidence = confidence < confidence_threshold
     drift_alert = (
         monitoring_status["drift_detected"]
         and prediction_monitor.claim_drift_alert(
-            MODEL_VERSION,
+            model_version,
             MONITORING_ALERT_COOLDOWN_SECONDS,
+            model_id=model_id,
         )
     )
     if low_confidence or drift_alert:
@@ -360,7 +499,8 @@ async def infer_image(
             "labels": {
                 "alertname": alert_name,
                 "severity": "warning",
-                "model": MODEL_VERSION,
+                "model_id": model_id,
+                "model": model_version,
                 "predicted_class": label,
             },
             "annotations": {
@@ -370,8 +510,9 @@ async def infer_image(
                     else "Image classifier confidence is below the configured threshold"
                 ),
                 "confidence": confidence,
-                "confidence_threshold": CONFIDENCE_THRESHOLD,
+                "confidence_threshold": confidence_threshold,
                 "probability_non_fractured": probability_non_fractured,
+                "class_probabilities": class_probabilities,
                 "monitoring_status": monitoring_status["status"],
                 "drift_detected": monitoring_status["drift_detected"],
                 "drift_reasons": reasons,
@@ -382,14 +523,17 @@ async def infer_image(
             },
         }
         state = initial_incident_state(incident_id, alert)
-        incident_store.create(incident_id, alert, state)
-        background_tasks.add_task(trigger_langgraph, incident_id, alert)
+        incident_store.create(incident_id, alert, state, model_id=model_id)
+        background_tasks.add_task(trigger_langgraph, incident_id, alert, state)
 
     return {
+        "model_id": model_id,
+        "model_version": model_version,
         "predicted_class": label,
         "confidence": confidence,
+        "class_probabilities": class_probabilities,
         "probability_non_fractured": probability_non_fractured,
-        "confidence_threshold": CONFIDENCE_THRESHOLD,
+        "confidence_threshold": confidence_threshold,
         "incident_id": incident_id,
         "incident_emitted": incident_id is not None,
         "monitoring": monitoring_status,
@@ -398,10 +542,30 @@ async def infer_image(
 
 @app.get("/monitoring/status")
 async def get_monitoring_status(
+    model_id: str = Query(default=DEFAULT_MODEL_ID),
     x_api_token: Optional[str] = Header(default=None),
 ):
     require_api_token(x_api_token)
-    return prediction_monitor.get_status(MODEL_VERSION)
+    try:
+        model_config = model_registry.get(model_id)
+    except UnknownModelError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    model_version = (
+        MODEL_VERSION if model_id == DEFAULT_MODEL_ID else model_config.model_path.name
+    )
+    return prediction_monitor.get_status(
+        model_version,
+        model_id=model_id,
+        window_size=prediction_monitor.window_size,
+        class_distribution_threshold=model_config.thresholds.get(
+            "class_distribution_distance",
+            MONITORING_CLASS_DISTRIBUTION_THRESHOLD,
+        ),
+        confidence_drop_threshold=model_config.thresholds.get(
+            "confidence_drop",
+            MONITORING_CONFIDENCE_DROP_THRESHOLD,
+        ),
+    )
 
 
 @app.get("/incidents")

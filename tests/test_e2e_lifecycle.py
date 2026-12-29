@@ -5,8 +5,8 @@ from fastapi.testclient import TestClient
 
 import app.api as api
 import app.mlflow_events as mlflow_events
-from app.config import BASE_MODEL_PATH
 from app.incidents import IncidentStore
+from app.remediation import ExecutionResult
 from app.workflow import (
     MonitoringExtraction,
     RemediationPlan,
@@ -65,7 +65,7 @@ class IncidentLifecycleE2ETests(unittest.TestCase):
             patch("app.workflow.monitoring_chain") as monitoring_chain,
             patch("app.workflow.rca_chain") as rca_chain,
             patch("app.workflow.remediation_chain") as remediation_chain,
-            patch("app.workflow.execute_allowlisted_command") as execute_command,
+            patch("app.workflow.execute_allowlisted_action") as execute_action,
         ):
             monitoring_chain.invoke.side_effect = monitoring_result
             rca_chain.invoke.return_value = RootCauseExtraction(
@@ -73,12 +73,9 @@ class IncidentLifecycleE2ETests(unittest.TestCase):
                 recommended_action="Manual review",
             )
             remediation_chain.invoke.return_value = RemediationPlan(
-                action_name="training_candidate",
-                execution_command=(
-                    "python lora_finetune.py --model "
-                    f"{BASE_MODEL_PATH.name} --incident e2e-test"
-                ),
+                action_name="retrain_candidate",
             )
+            execute_action.return_value = ExecutionResult(status="resolved")
             drift_response = self.client.post(
                 "/webhook/alertmanager",
                 json={
@@ -94,6 +91,11 @@ class IncidentLifecycleE2ETests(unittest.TestCase):
                 api.incident_store.get(drift_id)["status"],
                 "awaiting_approval",
             )
+            self.assertEqual(
+                api.incident_store.get(drift_id)["alert_payload"]["labels"]["model_id"],
+                "fracture",
+            )
+            execute_action.assert_not_called()
             rejected = self.client.post(
                 f"/webhook/reject/{drift_id}",
                 headers=self.headers,
@@ -118,6 +120,7 @@ class IncidentLifecycleE2ETests(unittest.TestCase):
                 api.incident_store.get(modality_id)["status"],
                 "awaiting_approval",
             )
+            execute_action.assert_not_called()
             approved = self.client.post(
                 f"/webhook/approve/{modality_id}",
                 headers=self.headers,
@@ -126,6 +129,34 @@ class IncidentLifecycleE2ETests(unittest.TestCase):
             self.assertEqual(
                 api.incident_store.get(modality_id)["status"],
                 "manual_action_required",
+            )
+
+            approved_drift_response = self.client.post(
+                "/webhook/alertmanager",
+                json={
+                    "alerts": [{
+                        "status": "firing",
+                        "labels": {"alertname": "approved_data_drift"},
+                    }]
+                },
+            )
+            approved_drift_id = approved_drift_response.json()["incident_ids"][0]
+            self.assertEqual(
+                api.incident_store.get(approved_drift_id)["status"],
+                "awaiting_approval",
+            )
+            execute_action.assert_not_called()
+            approved_drift = self.client.post(
+                f"/webhook/approve/{approved_drift_id}",
+                headers=self.headers,
+            )
+            self.assertEqual(approved_drift.status_code, 200)
+            execute_action.assert_called_once()
+            self.assertEqual(execute_action.call_args.args[0], "retrain_candidate")
+            self.assertEqual(execute_action.call_args.args[2].id, "fracture")
+            self.assertEqual(
+                api.incident_store.get(approved_drift_id)["status"],
+                "resolved",
             )
 
         runs_response = self.client.get("/mlflow/runs", headers=self.headers)
@@ -137,7 +168,8 @@ class IncidentLifecycleE2ETests(unittest.TestCase):
         }
         self.assertEqual(event_by_incident[drift_id], "incident_rejected")
         self.assertEqual(event_by_incident[modality_id], "incident_approved")
-        execute_command.assert_not_called()
+        self.assertEqual(event_by_incident[approved_drift_id], "incident_approved")
+        self.assertTrue(all(run["tags"].get("model_id") == "fracture" for run in runs))
 
 
 if __name__ == "__main__":

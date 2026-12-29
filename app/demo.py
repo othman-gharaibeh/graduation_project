@@ -58,12 +58,15 @@ with monitoring_tab:
     st.subheader("Prediction monitoring")
     st.caption(
         "The API records prediction metadata, not images. "
-        "The first window per model version is the reference baseline."
+        "Monitoring is isolated by model ID and model version."
     )
     if st.button("Refresh monitoring"):
         st.rerun()
     try:
-        monitoring = api_get("/monitoring/status")
+        model_entries = api_get("/models").get("models", [])
+        model_ids = [item["model_id"] for item in model_entries]
+        selected_model_id = st.selectbox("Model", model_ids, key="monitoring-model")
+        monitoring = api_get(f"/monitoring/status?model_id={selected_model_id}")
         st.metric("Monitor status", monitoring["status"])
         count_col, baseline_col, current_col = st.columns(3)
         count_col.metric("Predictions recorded", monitoring["prediction_count"])
@@ -90,6 +93,7 @@ with monitoring_tab:
             )
         st.json(
             {
+                "model_id": monitoring["model_id"],
                 "model_version": monitoring["model_version"],
                 "baseline": monitoring["baseline"],
                 "current_window": monitoring["current_window"],
@@ -102,6 +106,19 @@ with monitoring_tab:
 
 with alerts_tab:
     st.subheader("Generate a demo incident")
+    try:
+        configured_models = api_get("/models").get("models", [])
+        model_ids = [item["model_id"] for item in configured_models]
+        selected_model_id = (
+            st.selectbox("Model ID", model_ids, key="alert-model")
+            if model_ids
+            else None
+        )
+        if selected_model_id is None:
+            st.error("No configured models are available.")
+    except requests.RequestException as exc:
+        st.error(f"Could not load configured models: {exc}")
+        selected_model_id = None
     alert_kind = st.selectbox("Alert type", ["data_drift", "modality_mismatch"])
     if alert_kind == "data_drift":
         alert = {
@@ -110,6 +127,7 @@ with alerts_tab:
                 "alertname": "demo_data_drift",
                 "severity": "warning",
                 "incident_type": "data_drift",
+                "model_id": selected_model_id,
             },
             "annotations": {
                 "summary": "Synthetic image feature drift detected",
@@ -123,6 +141,7 @@ with alerts_tab:
                 "alertname": "demo_modality_mismatch",
                 "severity": "warning",
                 "incident_type": "modality_mismatch",
+                "model_id": selected_model_id,
             },
             "annotations": {
                 "summary": "Text input routed to an image classifier",
@@ -130,7 +149,7 @@ with alerts_tab:
             },
         }
     st.json(alert)
-    if st.button("Send firing alert"):
+    if st.button("Send firing alert", disabled=selected_model_id is None):
         try:
             response = requests.post(
                 f"{API_BASE_URL}/webhook/alertmanager",

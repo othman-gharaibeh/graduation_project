@@ -1,5 +1,6 @@
 import unittest
 
+import app.api as api
 from app.workflow import create_mlops_graph
 from tests.test_support import isolated_directory
 
@@ -31,6 +32,42 @@ class CheckpointPersistenceTests(unittest.TestCase):
             finally:
                 first_graph.checkpointer.conn.close()
                 second_graph.checkpointer.conn.close()
+
+    def test_legacy_checkpoint_defaults_missing_model_id_to_fracture(self):
+        with isolated_directory() as directory:
+            graph = create_mlops_graph(directory / "checkpoints.db")
+            try:
+                config = {"configurable": {"thread_id": "legacy-incident"}}
+                graph.update_state(
+                    config,
+                    {
+                        "incident_id": "legacy-incident",
+                        "alert_payload": {"labels": {"alertname": "old-alert"}},
+                        "incident_type": "data_drift",
+                        "severity": "warning",
+                        "root_cause": "legacy state",
+                        "remediation_plan": "legacy action",
+                        "deployment_approved": False,
+                        "current_status": "diagnosis_complete",
+                    },
+                    as_node="root_cause",
+                )
+
+                state = graph.get_state(config).values
+                self.assertNotIn("model_id", state)
+                self.assertEqual(
+                    api.ensure_checkpoint_model_id(
+                        "legacy-incident",
+                        state,
+                        graph=graph,
+                    ),
+                    "fracture",
+                )
+                resumed_state = graph.get_state(config)
+                self.assertEqual(resumed_state.values["model_id"], "fracture")
+                self.assertEqual(resumed_state.next, ("remediation",))
+            finally:
+                graph.checkpointer.conn.close()
 
 
 if __name__ == "__main__":

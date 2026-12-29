@@ -6,6 +6,8 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, Dict, Optional
 
+from app.config import DEFAULT_MODEL_ID
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -25,41 +27,98 @@ class IncidentStore:
 
     def _initialize(self) -> None:
         with self._lock, closing(self._connect()) as connection:
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS incidents (
-                    incident_id TEXT PRIMARY KEY,
-                    status TEXT NOT NULL,
-                    alert_payload TEXT NOT NULL,
-                    state TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS incidents (
+                        incident_id TEXT PRIMARY KEY,
+                        status TEXT NOT NULL,
+                        alert_payload TEXT NOT NULL,
+                        state TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        model_id TEXT NOT NULL DEFAULT '{DEFAULT_MODEL_ID}'
+                    )
+                    """
                 )
-                """
-            )
-            connection.commit()
+                columns = {
+                    row["name"]
+                    for row in connection.execute("PRAGMA table_info(incidents)")
+                }
+                if "model_id" not in columns:
+                    connection.execute(
+                        "ALTER TABLE incidents ADD COLUMN model_id TEXT "
+                        f"NOT NULL DEFAULT '{DEFAULT_MODEL_ID}'"
+                    )
+
+                rows = connection.execute(
+                    "SELECT incident_id, alert_payload, state, model_id FROM incidents"
+                ).fetchall()
+                for row in rows:
+                    model_id = row["model_id"] or DEFAULT_MODEL_ID
+                    payload = json.loads(row["alert_payload"])
+                    state = json.loads(row["state"])
+                    if not isinstance(payload, dict) or not isinstance(state, dict):
+                        raise ValueError(
+                            f"Incident '{row['incident_id']}' has invalid stored JSON"
+                        )
+                    labels = payload.setdefault("labels", {})
+                    if not isinstance(labels, dict):
+                        raise ValueError(
+                            f"Incident '{row['incident_id']}' has invalid alert labels"
+                        )
+                    labels.setdefault("model_id", model_id)
+                    state.setdefault("model_id", model_id)
+                    connection.execute(
+                        """
+                        UPDATE incidents
+                        SET model_id = ?, alert_payload = ?, state = ?
+                        WHERE incident_id = ?
+                        """,
+                        (
+                            model_id,
+                            json.dumps(payload),
+                            json.dumps(state),
+                            row["incident_id"],
+                        ),
+                    )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
 
     def create(
         self,
         incident_id: str,
         payload: Dict[str, Any],
         state: Optional[Dict[str, Any]] = None,
+        model_id: str = DEFAULT_MODEL_ID,
     ) -> None:
         now = utc_now()
+        stored_payload = dict(payload)
+        labels = stored_payload.setdefault("labels", {})
+        if not isinstance(labels, dict):
+            raise ValueError("Alert labels must be an object")
+        labels.setdefault("model_id", model_id)
+        stored_state = dict(state or {})
+        stored_state.setdefault("model_id", model_id)
         with self._lock, closing(self._connect()) as connection:
             connection.execute(
                 """
                 INSERT INTO incidents (
-                    incident_id, status, alert_payload, state, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    incident_id, status, alert_payload, state, created_at, updated_at,
+                    model_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     incident_id,
                     "processing",
-                    json.dumps(payload),
-                    json.dumps(state or {}),
+                    json.dumps(stored_payload),
+                    json.dumps(stored_state),
                     now,
                     now,
+                    model_id,
                 ),
             )
             connection.commit()
@@ -152,11 +211,15 @@ class IncidentStore:
 
     @staticmethod
     def _serialize(row: sqlite3.Row) -> Dict[str, Any]:
+        model_id = row["model_id"] or DEFAULT_MODEL_ID
+        state = json.loads(row["state"])
+        state.setdefault("model_id", model_id)
         return {
             "incident_id": row["incident_id"],
+            "model_id": model_id,
             "status": row["status"],
             "alert_payload": json.loads(row["alert_payload"]),
-            "state": json.loads(row["state"]),
+            "state": state,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }

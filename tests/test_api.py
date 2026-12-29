@@ -1,4 +1,7 @@
+import json
+import sqlite3
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -91,8 +94,9 @@ class IncidentApiTests(unittest.TestCase):
         self.assertEqual(response.json()["runs"][0]["run_id"], "run-1")
 
     def test_low_confidence_image_inference_emits_firing_incident(self):
-        with patch("app.api.predict_image", return_value=0.51), patch.object(
-            api, "CONFIDENCE_THRESHOLD", 0.8
+        with patch(
+            "app.api.predict_image_for_model",
+            return_value={"Fractured": 0.49, "Non-Fractured": 0.51},
         ), patch("app.api.trigger_langgraph"):
             response = self.client.post(
                 "/predict/image",
@@ -108,10 +112,16 @@ class IncidentApiTests(unittest.TestCase):
             incident["alert_payload"]["labels"]["alertname"],
             "low_image_confidence",
         )
+        self.assertEqual(incident["model_id"], "fracture")
+        self.assertEqual(
+            incident["alert_payload"]["labels"]["model_id"],
+            "fracture",
+        )
 
     def test_confident_image_inference_does_not_emit_incident(self):
-        with patch("app.api.predict_image", return_value=0.9), patch.object(
-            api, "CONFIDENCE_THRESHOLD", 0.8
+        with patch(
+            "app.api.predict_image_for_model",
+            return_value={"Fractured": 0.1, "Non-Fractured": 0.9},
         ):
             response = self.client.post(
                 "/predict/image",
@@ -125,10 +135,14 @@ class IncidentApiTests(unittest.TestCase):
     def test_prediction_window_shift_emits_drift_incident(self):
         with (
             patch(
-                "app.api.predict_image",
-                side_effect=[0.9, 0.9, 0.1, 0.1],
+                "app.api.predict_image_for_model",
+                side_effect=[
+                    {"Fractured": 0.1, "Non-Fractured": 0.9},
+                    {"Fractured": 0.1, "Non-Fractured": 0.9},
+                    {"Fractured": 0.9, "Non-Fractured": 0.1},
+                    {"Fractured": 0.9, "Non-Fractured": 0.1},
+                ],
             ),
-            patch.object(api, "CONFIDENCE_THRESHOLD", 0.7),
             patch.object(api, "MONITORING_ALERT_COOLDOWN_SECONDS", 3600),
             patch("app.api.trigger_langgraph"),
         ):
@@ -150,6 +164,7 @@ class IncidentApiTests(unittest.TestCase):
             "model_output_drift",
         )
         self.assertEqual(result["monitoring"]["prediction_count"], 4)
+        self.assertEqual(result["model_id"], "fracture")
 
     def test_monitoring_status_requires_token(self):
         unauthorized = self.client.get("/monitoring/status")
@@ -161,6 +176,99 @@ class IncidentApiTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "warming_up")
+
+    def test_unknown_model_ids_are_rejected_without_partial_incidents(self):
+        with patch("app.api.predict_image_for_model") as predict:
+            prediction = self.client.post(
+                "/predict/image?model_id=unknown",
+                files={"image": ("image.png", b"image-bytes", "image/png")},
+            )
+        self.assertEqual(prediction.status_code, 422)
+        predict.assert_not_called()
+
+        before = api.incident_store.list_all()
+        response = self.client.post(
+            "/webhook/alertmanager",
+            json={
+                "alerts": [
+                    {
+                        "status": "firing",
+                        "labels": {"model_id": "fracture"},
+                    },
+                    {
+                        "status": "firing",
+                        "labels": {"model_id": "unknown"},
+                    },
+                ]
+            },
+        )
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(api.incident_store.list_all(), before)
+
+    def test_model_listing_uses_configured_ids(self):
+        response = self.client.get("/models")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            {model["model_id"] for model in response.json()["models"]},
+            {"fracture", "flowers"},
+        )
+
+    def test_prediction_supports_a_multiclass_model(self):
+        model_path = self.temp_directory / "flowers.keras"
+        model_path.write_bytes(b"configured-model-marker")
+        model_config = SimpleNamespace(
+            id="flowers",
+            model_path=model_path,
+            class_names=("daisy", "dandelion", "roses", "sunflowers", "tulips"),
+            thresholds={
+                "confidence": 0.5,
+                "class_distribution_distance": 0.3,
+                "confidence_drop": 0.15,
+            },
+        )
+
+        class Registry:
+            @staticmethod
+            def get(model_id):
+                if model_id != "flowers":
+                    raise AssertionError(f"Unexpected model id: {model_id}")
+                return model_config
+
+        probabilities = {
+            "daisy": 0.1,
+            "dandelion": 0.1,
+            "roses": 0.1,
+            "sunflowers": 0.1,
+            "tulips": 0.6,
+        }
+        with (
+            patch.object(api, "model_registry", Registry()),
+            patch("app.api.predict_image_for_model", return_value=probabilities),
+        ):
+            response = self.client.post(
+                "/predict/image?model_id=flowers",
+                files={"image": ("flower.png", b"image-bytes", "image/png")},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        self.assertEqual(result["model_id"], "flowers")
+        self.assertEqual(result["model_version"], "flowers.keras")
+        self.assertEqual(result["predicted_class"], "tulips")
+        self.assertEqual(result["class_probabilities"], probabilities)
+        self.assertIsNone(result["probability_non_fractured"])
+        self.assertEqual(result["monitoring"]["model_id"], "flowers")
+        self.assertEqual(result["monitoring"]["prediction_count"], 1)
+        connection = sqlite3.connect(api.prediction_monitor.database_path)
+        try:
+            stored_probabilities = connection.execute(
+                "SELECT probabilities_json FROM prediction_events WHERE model_id = ?",
+                ("flowers",),
+            ).fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual(json.loads(stored_probabilities), probabilities)
 
     def test_health_liveness_is_available_without_token(self):
         response = self.client.get("/health/live")

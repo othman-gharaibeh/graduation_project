@@ -1,34 +1,67 @@
+import sys
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from app.remediation import execute_allowlisted_command
+from app.model_config import model_registry
+from app.remediation import execute_allowlisted_action
 from tests.test_support import isolated_directory
 
 
 class RemediationTests(unittest.TestCase):
-    def test_rejects_extra_arguments_and_shell_prefixes(self):
+    def test_action_command_comes_only_from_server_configuration(self):
         with isolated_directory() as directory:
-            script = directory / "lora_finetune.py"
-            script.write_text("", encoding="utf-8")
-
-            self.assertEqual(
-                execute_allowlisted_command(
-                    "python lora_finetune.py --model demo --incident 123 && shutdown",
+            script = directory / "configured_script.py"
+            with patch(
+                "app.remediation.subprocess.run",
+                return_value=SimpleNamespace(
+                    returncode=0,
+                    stdout="candidate saved",
+                    stderr="",
+                ),
+            ) as run:
+                result = execute_allowlisted_action(
+                    "retrain_candidate",
+                    "incident-123",
+                    model_registry.get("fracture"),
                     script,
-                ).status,
-                "manual_action_required",
+                )
+
+        self.assertEqual(result.status, "resolved")
+        self.assertEqual(
+            run.call_args.args[0],
+            [
+                sys.executable,
+                str(script),
+                "--model",
+                "fracture_model.keras.zip",
+                "--incident",
+                "incident-123",
+            ],
+        )
+        self.assertNotIn("shell", run.call_args.kwargs)
+
+    def test_unconfigured_action_does_not_execute_a_command(self):
+        with patch("app.remediation.subprocess.run") as run:
+            result = execute_allowlisted_action(
+                "retrain_candidate",
+                "incident-123",
+                model_registry.get("flowers"),
             )
 
-    def test_rejects_wrong_command(self):
-        with isolated_directory() as directory:
-            script = directory / "lora_finetune.py"
+        self.assertEqual(result.status, "manual_action_required")
+        run.assert_not_called()
 
-            self.assertEqual(
-                execute_allowlisted_command(
-                    "python other_script.py --model demo --incident 123",
-                    script,
-                ).status,
-                "manual_action_required",
+    def test_unknown_action_does_not_execute_a_command(self):
+        with patch("app.remediation.subprocess.run") as run:
+            result = execute_allowlisted_action(
+                "python shutdown",
+                "incident-123",
+                model_registry.get("fracture"),
             )
+
+        self.assertEqual(result.status, "manual_action_required")
+        run.assert_not_called()
 
 
 if __name__ == "__main__":
