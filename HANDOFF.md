@@ -11,13 +11,11 @@ own servers. Stack: FastAPI, LangGraph, LangChain/Ollama, TensorFlow/Keras,
 MLflow, SQLite, Streamlit. Use Python 3.11.9 (a run with 3.14 failed).
 
 ## Where the last agent stopped
-Branch `stage-5` in `C:\Users\othma\Desktop\copy`. All Stage 5 security and
-rules-first fixes are committed (`bc2ea86`). All 75 tests pass locally
-(`Ran 75 tests in 29.702s`, `OK`). In a fresh clone (as CI runs), the forbidden-file
-check passes, 70 tests pass, and **5 tests fail/error because
-`models/fracture_model.keras.zip` is no longer tracked** (awaiting user decision
-before changing them). Docker Compose could not be built/started because Docker,
-Podman, and WSL are not installed on this host. Stopped for Stage 5 review.
+Branch `stage-5` in `C:\Users\othma\Desktop\copy`. All Stage 5 CI, auth,
+operator login, and untracking items are committed (`6188afa`). Locally:
+`Ran 77 tests in 35.902s`, `OK` (including both real-model tests). Fresh
+clone: forbidden-file check clean, 0 tracked images, `Ran 77 tests in 33.148s`,
+`OK (skipped=2)`. Stopped for Stage 5 review.
 
 ## Before changing anything
 1. Read `docs/stage2_detection_evaluation.md` and `docs/stage3_start.md`.
@@ -110,20 +108,29 @@ Podman, and WSL are not installed on this host. Stopped for Stage 5 review.
     - Shared `X-API-Token` downgraded to read-only `viewer` (`403` on approve,
       reject, and label); added `scripts/create_user.py` and documented first
       operator bootstrap in `README.md`.
-- Local test run (`.venv\Scripts\python.exe`, Python 3.11.9): 75 passed (`OK`).
-- Fresh-clone test run (no untracked models): forbidden-file check passes;
-  70 passed, 3 failed (`tests/test_api.py` 503 check before mocked predictor),
-  2 errored (`tests/test_training.py` loading real `fracture_model.keras.zip`).
-  Also noted: 2,317 legacy images under `models/test/` are still tracked in Git.
-- Docker Compose build/start blocked: Docker, Podman, and WSL are not installed.
-- The live Streamlit and Ollama workflow has not been verified.
+  - Stage 5 CI & client fixes (`6188afa`):
+    - Untracked 2,317 images under `models/test/` (`git rm -r --cached`, kept
+      locally, history untouched); added `models/test/*` to CI forbidden-file
+      check. Verified `git ls-remote origin` is empty (not on remote).
+    - `tests/test_api.py` now points `model_path` at a temp file (keeping all
+      assertions); `tests/test_training.py` gates the 2 real-model tests with
+      `skipUnless` and clear reasons.
+    - Updated `app/demo.py` (Streamlit sidebar sign-in, operator-gated
+      approve/reject/label buttons, bearer webhook token for synthetic alerts)
+      and `scripts/e2e_demo.py` (operator login + bearer webhook token).
+    - Added `docker-smoke` job to `.github/workflows/ci.yml` that builds the
+      image, starts it with dummy tokens, and checks `/health/live`.
+    - Added tests in `tests/test_stage5.py` verifying operator login,
+      approve + label audit entries, `e2e_demo` bearer auth, and CI checks.
+- Local test run (`.venv\Scripts\python.exe`, Python 3.11.9): 77 passed (`OK`,
+  0 skipped; both real-model tests executed).
+- Fresh-clone CI test run: forbidden-file check clean, 0 tracked images,
+  77 tests run, `OK (skipped=2)`.
+- The live Streamlit and Ollama workflow has not been verified interactively.
 
 ## Next: Stage 5 review
-1. Decide how to handle the 5 tests that need `models/fracture_model.keras.zip`
-   in CI (mock path check in `test_api.py` and skip/guard real-model tests in
-   `test_training.py`) and whether to untrack the 2,317 `models/test/` images.
-2. Run Docker Compose build/start on a host with Docker installed.
-3. Wait for final approval of Stage 5.
+1. Wait for final approval of Stage 5 (and push/verify GitHub Actions
+   `docker-smoke` job on remote if desired).
 
 ## Later, one stage at a time
 **Stage 4:** give the diagnosis agent read-only tools (prediction stats, model
