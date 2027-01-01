@@ -1,0 +1,90 @@
+# Handoff
+
+You are taking over this project from another coding agent. You have no memory of
+that work, so this file and the Git history are your context. This file was
+written from the old agent's reports. Where it disagrees with the code, trust the
+code and tell me.
+
+## Project
+Human-approved incident response for image classification models, running on our
+own servers. Stack: FastAPI, LangGraph, LangChain/Ollama, TensorFlow/Keras,
+MLflow, SQLite, Streamlit. Use Python 3.11.9 (a run with 3.14 failed).
+
+## Where the last agent stopped
+Branch `stage-3` in `C:\Users\othma\Desktop\copy`. All Stage 3 code, doc,
+promotion-gate, rollback, and offline test updates are committed, and the full
+offline test suite passes (`Ran 60 tests in 16.324s`, `OK`). No training run
+has been executed yet for the LoRA vs plain head comparison.
+
+## Before changing anything
+1. Read `docs/stage2_detection_evaluation.md` and `docs/stage3_start.md`.
+2. Check the current branch (expected: `stage-3`), `git status`, `git log` and
+   `git diff 0349571`.
+3. Run the tests.
+4. Mark each Next item as done, half done or not started, and report any test
+   failures. Wait for my OK.
+
+## Done
+- Stage 1: per-model config and adapters, `model_id`, and a Flowers model
+  (EfficientNetB0, 5 classes). Verified in `app/model_config.py`,
+  `app/model_adapters.py`, and `config/models/`.
+- Stage 2 (approved): drift detection and alert grouping. Temperature calibration
+  is off. Mild darkening is often missed.
+- Stage 3 so far (commit `0349571`): labelling needs the approval API token;
+  flagged images are stored for Flowers only and deleted after labelling; Flowers
+  split is 2,562 training, 363 validation and 741 frozen test, with a manifest;
+  one fresh head was trained (93.11% validation accuracy, no test score reported).
+- Stage 3 hardening completed:
+  - Fracture retraining and promotion disabled (`allowed_actions: []`,
+    `retraining_method: manual`, `lora_finetune.py` exits with disabled message);
+    drift incidents go to manual handling.
+  - Fracture accuracy figures and drift false-alarm rates marked invalid /
+    optimistic (289 exact hash overlaps) in `README.md`, `docs/architecture.md`,
+    and `docs/stage2_detection_evaluation.md`; stale Flowers/fracture notes in
+    `README.md` cleaned up.
+  - Flowers feedback head retraining enabled (`retrain_candidate`,
+    `keras_dense_head`, `scripts/train_flowers_feedback.py`) using labelled
+    features plus frozen-manifest `training` features only (never `frozen_test`),
+    with offline unit tests in `tests/test_feedback_training.py`.
+  - Flowers promotion gate and rollback (`scripts/promote_flowers.py`,
+    `scripts/rollback_flowers.py`) fixed (`beats_current` `NameError`) and
+    covered by offline temp-MLflow tests in `tests/test_promotion.py` (accept
+    better, reject worse, reject per-class recall drop, rollback to previous
+    champion).
+  - E2E demo (`scripts/e2e_demo.py`) and lifecycle test
+    (`tests/test_e2e_lifecycle.py`) moved to Flowers.
+- Last test run (`.venv\Scripts\python.exe`, Python 3.11.9): 60 passed (`OK`).
+- The live Streamlit and Ollama workflow has not been verified.
+
+## Next: finish Stage 3
+1. After user approval for training, compare LoRA vs plain head retraining on
+   Flowers using the `training` and `validation` splits only (never the frozen
+   test set), and record the comparison results.
+2. Ask for Stage 3 end-of-stage review before starting Stage 4.
+
+## Later, one stage at a time
+**Stage 4:** give the diagnosis agent read-only tools (prediction stats, model
+history, reference comparison, past incidents). It returns cause, evidence, an
+allowlisted action and confidence; "unknown" is allowed. Treat alert text as
+untrusted. Create 30-50 scenarios with known causes, compare a rules-only
+baseline with the real Ollama agent, and write results to `docs/evaluation.md`.
+
+**Stage 5:** deduplicate alerts by fingerprint and `startsAt`; add user accounts,
+operator and viewer roles and an approval audit log; use a separate webhook
+token; add Docker Compose and CI.
+
+**Out of scope:** Kubernetes, Kafka, multi-tenancy, actions without approval,
+object detection, text models.
+
+## Rules
+- Keep human approval before actions, allowlisted server-configured commands
+  only, no shell commands built from LLM output, manual model promotion and no
+  image storage by default.
+- Never train, tune or calibrate on the frozen test set.
+- Never print or commit secrets. Keep images, datasets and models out of Git.
+- Never invent results.
+- Tests stay offline, with a mocked LLM and no training.
+- Ask before any training run, download, major dependency, breaking API change or
+  data deletion.
+- Commit after each item and update the Done and Next lists in this file.
+- Stop for my review at the end of each stage.
