@@ -15,4 +15,6 @@ models/flowers/
 data/flower_photos/*
 !data/flower_photos/LICENSE.txt
 .migration-backups/
+feedback.db
+data/flagged_images/
 .test-runtime/

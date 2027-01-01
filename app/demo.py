@@ -50,8 +50,8 @@ with st.sidebar:
     except requests.RequestException as exc:
         st.error(f"API unavailable: {exc}")
 
-monitoring_tab, alerts_tab, incidents_tab, runs_tab = st.tabs(
-    ["Model monitoring", "Synthetic alerts", "Incidents", "MLflow runs"]
+monitoring_tab, alerts_tab, incidents_tab, feedback_tab, runs_tab = st.tabs(
+    ["Model monitoring", "Synthetic alerts", "Incidents", "Flagged cases", "MLflow runs"]
 )
 
 with monitoring_tab:
@@ -193,6 +193,46 @@ with incidents_tab:
                                 st.error(f"Rejection failed: {exc}")
     except requests.RequestException as exc:
         st.error(f"Could not load incidents: {exc}")
+
+with feedback_tab:
+    st.subheader("Flagged cases")
+    try:
+        cases = api_get("/feedback/cases").get("cases", [])
+        if not cases:
+            st.info("No flagged cases yet.")
+        for case in cases:
+            title = (
+                f"{case['model_id']} · "
+                f"{'labelled' if case['label'] else 'unlabelled'} · "
+                f"{case['case_id'][:8]}"
+            )
+            with st.expander(title):
+                st.json(case)
+                if case["labelable"] and case["label"] is None:
+                    label = st.text_input(
+                        "Reviewer label",
+                        key=f"feedback-label-{case['case_id']}",
+                    )
+                    if st.button(
+                        "Save label",
+                        key=f"feedback-save-{case['case_id']}",
+                    ):
+                        try:
+                            response = requests.post(
+                                f"{API_BASE_URL}/feedback/cases/{case['case_id']}/label",
+                                headers=HEADERS,
+                                json={"label": label},
+                                timeout=10,
+                            )
+                            response.raise_for_status()
+                            st.success("Label saved and flagged image deleted.")
+                            st.rerun()
+                        except requests.RequestException as exc:
+                            st.error(f"Could not label case: {exc}")
+                elif not case["labelable"]:
+                    st.warning("This model is configured with image retention off.")
+    except requests.RequestException as exc:
+        st.error(f"Could not load flagged cases: {exc}")
 
 with runs_tab:
     st.subheader("MLflow experiment runs and incident events")

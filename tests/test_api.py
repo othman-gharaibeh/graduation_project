@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 import app.api as api
 from app.incidents import IncidentStore
+from app.feedback import FeedbackStore
 from app.monitoring import PredictionMonitor
 from app.workflow import create_mlops_graph
 from tests.test_support import isolated_directory
@@ -28,6 +29,11 @@ class IncidentApiTests(unittest.TestCase):
             class_distribution_threshold=0.5,
             confidence_drop_threshold=0.2,
         )
+        self.original_feedback_store = api.feedback_store
+        api.feedback_store = FeedbackStore(
+            self.temp_directory / "feedback.db",
+            self.temp_directory / "flagged",
+        )
         self.original_graph = api.mlops_graph
         api.mlops_graph = create_mlops_graph(
             self.temp_directory / "checkpoints.db"
@@ -41,6 +47,7 @@ class IncidentApiTests(unittest.TestCase):
         self.client.__exit__(None, None, None)
         api.incident_store = self.original_store
         api.prediction_monitor = self.original_monitor
+        api.feedback_store = self.original_feedback_store
         api.mlops_graph = self.original_graph
         self.token_patch.stop()
         self.temp_context.__exit__(None, None, None)
@@ -48,6 +55,30 @@ class IncidentApiTests(unittest.TestCase):
     def test_incident_routes_require_token(self):
         response = self.client.get("/incidents")
         self.assertEqual(response.status_code, 401)
+
+    def test_labelling_requires_the_approval_api_token(self):
+        case = api.feedback_store.create_case(
+            "incident-label",
+            "flowers",
+            "flowers-v1",
+            [0.1, 0.2],
+            True,
+            b"server-generated-image",
+        )
+        unauthorized = self.client.post(
+            f"/feedback/cases/{case['case_id']}/label",
+            json={"label": "daisy"},
+        )
+        self.assertEqual(unauthorized.status_code, 401)
+
+        authorized = self.client.post(
+            f"/feedback/cases/{case['case_id']}/label",
+            headers={"X-API-Token": "test-token"},
+            json={"label": "daisy"},
+        )
+        self.assertEqual(authorized.status_code, 200)
+        self.assertEqual(authorized.json()["label"], "daisy")
+        self.assertTrue(authorized.json()["image_deleted"])
 
     def test_approval_rejects_unknown_incident(self):
         response = self.client.post(

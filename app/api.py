@@ -30,6 +30,8 @@ from app.config import (
     APPROVAL_API_TOKEN,
     CONFIDENCE_THRESHOLD,
     DEFAULT_MODEL_ID,
+    FEEDBACK_DATABASE,
+    FLAGGED_IMAGE_DIRECTORY,
     INCIDENT_DATABASE,
     MLFLOW_TRACKING_URI,
     MODEL_VERSION,
@@ -43,6 +45,7 @@ from app.config import (
 from app.incidents import IncidentStore
 from app.inference import embed_image_for_model, predict_image_for_model
 from app.calibration import TemperatureCalibration
+from app.feedback import FeedbackStore
 from app.image_quality import measure_image_quality
 from app.mlflow_events import list_mlflow_runs, log_incident_event
 from app.model_config import UnknownModelError, model_registry
@@ -51,6 +54,7 @@ from app.workflow import mlops_graph
 
 
 incident_store = IncidentStore(INCIDENT_DATABASE)
+feedback_store = FeedbackStore(FEEDBACK_DATABASE, FLAGGED_IMAGE_DIRECTORY)
 prediction_monitor = PredictionMonitor(
     INCIDENT_DATABASE,
     window_size=MONITORING_WINDOW_SIZE,
@@ -400,6 +404,35 @@ async def get_mlflow_runs(
         ) from exc
 
 
+@app.get("/feedback/cases")
+async def list_feedback_cases(
+    limit: int = Query(default=100, ge=1, le=1000),
+    x_api_token: Optional[str] = Header(default=None),
+):
+    require_api_token(x_api_token)
+    return {"cases": feedback_store.list_cases(limit)}
+
+
+@app.post("/feedback/cases/{case_id}/label")
+async def label_feedback_case(
+    case_id: str,
+    request: Request,
+    x_api_token: Optional[str] = Header(default=None),
+):
+    require_api_token(x_api_token)
+    body = await request.json()
+    label = body.get("label") if isinstance(body, dict) else None
+    if not isinstance(label, str):
+        raise HTTPException(status_code=422, detail="Label must be a string")
+    try:
+        case = feedback_store.label_case(case_id, label.strip())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if case is None:
+        raise HTTPException(status_code=404, detail="Feedback case not found")
+    return case
+
+
 @app.get("/models")
 async def get_models():
     return {
@@ -569,6 +602,16 @@ async def infer_image(
                 existing["incident_id"] if existing is not None else str(uuid.uuid4())
             )
             if existing is not None:
+                feedback_case = None
+                if model_config.keep_flagged_images:
+                    feedback_case = feedback_store.create_case(
+                        existing["incident_id"],
+                        model_id,
+                        model_version,
+                        embedding,
+                        True,
+                        image_bytes,
+                    )
                 return {
                     "model_id": model_id,
                     "model_version": model_version,
@@ -580,6 +623,7 @@ async def infer_image(
                     "incident_id": incident_id,
                     "incident_emitted": False,
                     "incident_grouped": True,
+                    "feedback_case": feedback_case,
                     "monitoring": monitoring_status,
                 }
         else:
@@ -615,6 +659,14 @@ async def infer_image(
         }
         state = initial_incident_state(incident_id, alert)
         incident_store.create(incident_id, alert, state, model_id=model_id)
+        feedback_store.create_case(
+            incident_id,
+            model_id,
+            model_version,
+            embedding,
+            model_config.keep_flagged_images,
+            image_bytes if model_config.keep_flagged_images else None,
+        )
         background_tasks.add_task(trigger_langgraph, incident_id, alert, state)
 
     return {

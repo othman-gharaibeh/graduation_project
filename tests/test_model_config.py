@@ -21,11 +21,11 @@ class ModelConfigTests(unittest.TestCase):
         self.assertEqual(flowers.model_path.name, "flower_efficientnetb0.keras")
         self.assertEqual(
             flowers.candidate_model_path.name,
-            "flower_efficientnetb0.keras",
+            "flower_efficientnetb0_clean_split.keras",
         )
         self.assertEqual(flowers.allowed_actions, frozenset())
         self.assertEqual(flowers.retraining_method, "keras_dense_head")
-        self.assertFalse(flowers.keep_flagged_images)
+        self.assertTrue(flowers.keep_flagged_images)
 
     def test_unknown_model_id_is_not_resolved_as_a_path(self):
         with self.assertRaises(UnknownModelError):
