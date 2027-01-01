@@ -11,10 +11,12 @@ own servers. Stack: FastAPI, LangGraph, LangChain/Ollama, TensorFlow/Keras,
 MLflow, SQLite, Streamlit. Use Python 3.11.9 (a run with 3.14 failed).
 
 ## Where the last agent stopped
-Branch `stage-3` in `C:\Users\othma\Desktop\copy`. All Stage 3 code, doc,
-promotion-gate, rollback, and offline test updates are committed, and the full
-offline test suite passes (`Ran 60 tests in 16.324s`, `OK`). No training run
-has been executed yet for the LoRA vs plain head comparison.
+Branch `stage-3` in `C:\Users\othma\Desktop\copy`. All Stage 3 items are
+complete and committed, including the Flowers LoRA vs plain head comparison
+(`docs/stage3_lora_vs_head_comparison.md`, raw JSON in
+`docs/stage3_lora_vs_head_results.json`). The full offline test suite passed
+before the comparison (`Ran 60 tests in 16.260s`, `OK`). Stopped for Stage 3
+review before starting Stage 4.
 
 ## Before changing anything
 1. Read `docs/stage2_detection_evaluation.md` and `docs/stage3_start.md`.
@@ -53,14 +55,18 @@ has been executed yet for the LoRA vs plain head comparison.
     champion).
   - E2E demo (`scripts/e2e_demo.py`) and lifecycle test
     (`tests/test_e2e_lifecycle.py`) moved to Flowers.
+  - Flowers LoRA (rank 8) vs plain head retraining comparison completed across
+    3 seeds (6 runs) on `training` (2,562) and `validation` (363) splits only,
+    without touching `frozen_test`, MLflow aliases, or the serving model.
+    Mean validation accuracy: plain head 93.48% (2.394 s, 6,405 params) vs
+    LoRA 93.20% (2.527 s, 10,285 params); diff −0.28 pp (< 2.00 pp rule), so
+    **plain head retraining** is selected. See
+    `docs/stage3_lora_vs_head_comparison.md`.
 - Last test run (`.venv\Scripts\python.exe`, Python 3.11.9): 60 passed (`OK`).
 - The live Streamlit and Ollama workflow has not been verified.
 
-## Next: finish Stage 3
-1. After user approval for training, compare LoRA vs plain head retraining on
-   Flowers using the `training` and `validation` splits only (never the frozen
-   test set), and record the comparison results.
-2. Ask for Stage 3 end-of-stage review before starting Stage 4.
+## Next: Stage 3 review
+1. Wait for user review/approval of Stage 3 before starting Stage 4.
 
 ## Later, one stage at a time
 **Stage 4:** give the diagnosis agent read-only tools (prediction stats, model
