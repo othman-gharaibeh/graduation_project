@@ -4,8 +4,10 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 from app.diagnosis_agent import (
+    DiagnosisExplanation,
     DiagnosisResult,
     diagnose_incident,
+    diagnose_with_rules_and_explanation,
     enforce_diagnosis_policy,
 )
 from app.diagnosis_baseline import diagnose_with_rules
@@ -125,6 +127,90 @@ class DiagnosisToolAndPolicyTests(unittest.TestCase):
             self.assertIn(result.cause, data["causes"])
             self.assertIn(result.action, data["allowed_actions"])
             self.assertTrue(0.0 <= result.confidence <= 1.0)
+
+    def test_rules_decide_cause_and_action_and_llm_gets_no_raw_alert_text(self):
+        evidence = {
+            "prediction_stats": {
+                "window_count": 50,
+                "mean_confidence": 0.58,
+                "confidence_drop": 0.24,
+                "class_distribution_distance": 0.11,
+                "decode_error_rate": 0.0,
+            },
+            "model_history": {
+                "allowed_actions": ["retrain_candidate"],
+                "recent_version_change": False,
+                "days_since_promotion": 14,
+            },
+            "reference_comparison": {
+                "embedding_auc": 0.76,
+                "auc_threshold": 0.67,
+                "consecutive_drift_windows": 2,
+                "brightness_ratio": 0.52,
+                "sharpness_ratio": 0.95,
+                "domain_mismatch_likely": False,
+            },
+            "past_incidents": [],
+        }
+        mock_explainer = MagicMock()
+        mock_explainer.invoke.return_value = DiagnosisExplanation(
+            explanation="Brightness dropped to 0.52x reference, causing lower confidence."
+        )
+
+        result = diagnose_with_rules_and_explanation(
+            "flowers",
+            evidence,
+            explainer_chain=mock_explainer,
+        )
+
+        self.assertEqual(result.decision_source, "rules")
+        self.assertEqual(result.cause, "image_quality_degradation")
+        self.assertEqual(result.action, "manual")
+        self.assertEqual(result.explanation_status, "ok")
+        self.assertIn("Brightness dropped", result.explanation)
+
+        invoked_keys = set(mock_explainer.invoke.call_args.args[0].keys())
+        self.assertNotIn("alert_payload", invoked_keys)
+        self.assertNotIn("untrusted_alert", invoked_keys)
+
+    def test_rules_decision_returned_without_explanation_when_ollama_is_down(self):
+        evidence = {
+            "prediction_stats": {
+                "window_count": 50,
+                "mean_confidence": 0.64,
+                "confidence_drop": 0.17,
+                "class_distribution_distance": 0.09,
+                "decode_error_rate": 0.0,
+            },
+            "model_history": {
+                "allowed_actions": [],
+                "recent_version_change": False,
+                "days_since_promotion": 50,
+            },
+            "reference_comparison": {
+                "embedding_auc": 0.80,
+                "auc_threshold": 0.68,
+                "consecutive_drift_windows": 2,
+                "brightness_ratio": 1.0,
+                "sharpness_ratio": 0.98,
+                "domain_mismatch_likely": False,
+            },
+            "past_incidents": [],
+        }
+        failing_explainer = MagicMock()
+        failing_explainer.invoke.side_effect = ConnectionError("Ollama unavailable")
+
+        result = diagnose_with_rules_and_explanation(
+            "fracture",
+            evidence,
+            explainer_chain=failing_explainer,
+        )
+
+        self.assertEqual(result.decision_source, "rules")
+        self.assertEqual(result.cause, "data_drift")
+        self.assertEqual(result.action, "manual")
+        self.assertIsNone(result.explanation)
+        self.assertEqual(result.explanation_status, "unavailable")
 
 
 if __name__ == "__main__":

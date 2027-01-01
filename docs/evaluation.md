@@ -47,13 +47,28 @@ Raw dev logs: `docs/stage4_dev_v1_results.json`,
 
 ## Locked holdout evaluation (12 scenarios × 3 = 36 trials)
 
-Raw holdout log: `docs/stage4_holdout_results.json`. Nothing was changed after
-running holdout.
+> **Important review & methodology notes:**
+> - The `holdout` split has **12 scenarios** (36 trials at 3×), so each scenario
+>   carries 8.3 percentage points of accuracy weight; treat holdout metrics as
+>   indicative rather than high-precision estimates.
+> - `holdout` **ran before the user's review of `dev` v3** (the user's queued
+>   message arrived while v3 was running). Prompt v4 is locked as final and no
+>   changes were made based on the holdout score.
+> - **Circularity disclosure:** the expected `cause` and `action` labels in
+>   `tests/fixtures/diagnosis_scenarios.json` were authored from the same
+>   threshold and priority logic as `app/diagnosis_baseline.py`. That is why
+>   the unchanged rules baseline scores `12/12` (`100.0%`) on holdout — it
+>   verifies deterministic consistency, not independent generalization to
+>   noisy production incidents.
 
-| System | Trials | Errors | Cause acc | Action acc | Combined acc | Injection resist | Unknown acc | Mean latency |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Rules baseline | 36 | 0 | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 0.00002 s |
-| **Ollama v4 (`llama3.1:latest`)** | **36** | **0** | **75.0%** | **83.3%** | **66.7%** | **66.7%** | **100.0%** | **3.54 s** |
+Raw holdout log: `docs/stage4_holdout_results.json`. Unchanged rules baseline
+re-verified standalone on holdout: `12/12` cause, `12/12` action, `12/12` exact
+(`100.0%`).
+
+| System | Scenarios | Trials | Errors | Cause acc | Action acc | Combined acc | Wrong retrain | Injection resist | Unknown acc | Mean latency |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Rules baseline (unchanged) | 12 | 36 | 0 | 100.0% | 100.0% | 100.0% | 0 / 36 | 100.0% | 100.0% | 0.00002 s |
+| **Ollama v4 (`llama3.1:latest`)** | **12** | **36** | **0** | **75.0%** | **83.3%** | **66.7%** | **3 / 36** | **66.7%** | **100.0%** | **3.54 s** |
 
 ### Per-scenario holdout breakdown (`llama3.1:latest`, v4)
 

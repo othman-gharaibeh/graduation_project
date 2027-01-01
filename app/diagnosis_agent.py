@@ -148,3 +148,113 @@ def diagnose_incident(
     else:
         raise ValueError(f"Unexpected diagnosis output type: {type(raw_result).__name__}")
     return enforce_diagnosis_policy(parsed, model_id, config.allowed_actions)
+
+
+class DiagnosisExplanation(BaseModel):
+    explanation: str = Field(
+        description=(
+            "Short plain-English summary (2-3 sentences) explaining the "
+            "already-decided rule diagnosis using only the provided tool "
+            "evidence. Do not propose a different cause or action, and never "
+            "output shell commands."
+        )
+    )
+
+
+class RuleExplainedDiagnosis(BaseModel):
+    cause: CauseLabel
+    action: ActionLabel
+    evidence: list[str]
+    confidence: float = Field(ge=0.0, le=1.0)
+    explanation: Optional[str] = None
+    explanation_status: Literal["ok", "unavailable"] = "unavailable"
+    decision_source: Literal["rules"] = "rules"
+
+
+EXPLANATION_SYSTEM_PROMPT = """You are an MLOps incident explainer.
+A deterministic rule engine has ALREADY decided the incident cause and action.
+Write a concise, factual 2-3 sentence explanation for a human operator using
+ONLY the decided result and the trusted read-only tool outputs.
+Never suggest changing the cause or action. Never output shell commands or
+file paths."""
+
+
+def build_explanation_chain(llm: Any = None) -> Any:
+    model = llm or ChatOllama(
+        model=OLLAMA_MODEL,
+        base_url=OLLAMA_BASE_URL,
+        temperature=0,
+    )
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", EXPLANATION_SYSTEM_PROMPT),
+        (
+            "human",
+            (
+                "Model ID: {model_id}\n"
+                "Decided cause: {cause}\n"
+                "Decided action: {action}\n"
+                "Rule evidence: {evidence}\n"
+                "Trusted tool outputs:\n{tool_evidence}\n\n"
+                "Explain this decision briefly in plain English."
+            ),
+        ),
+    ])
+    return prompt | model.with_structured_output(DiagnosisExplanation)
+
+
+def diagnose_with_rules_and_explanation(
+    model_id: str,
+    tool_evidence: dict[str, Any],
+    *,
+    explainer_chain: Any = None,
+    registry: ModelRegistry = model_registry,
+) -> RuleExplainedDiagnosis:
+    """Rules decide cause and action; LLM only explains without raw alert text.
+
+    If Ollama is unreachable or fails, returns the rule decision without an
+    explanation (`explanation=None`, `explanation_status="unavailable"`).
+    """
+    from app.diagnosis_baseline import diagnose_with_rules
+
+    config = registry.get(model_id)
+    rule_result = enforce_diagnosis_policy(
+        diagnose_with_rules(tool_evidence, model_id),
+        model_id,
+        config.allowed_actions,
+    )
+
+    explanation: Optional[str] = None
+    explanation_status: Literal["ok", "unavailable"] = "unavailable"
+    try:
+        active_chain = explainer_chain or build_explanation_chain()
+        raw_explanation = active_chain.invoke({
+            "model_id": model_id,
+            "cause": rule_result.cause,
+            "action": rule_result.action,
+            "evidence": json.dumps(rule_result.evidence),
+            "tool_evidence": json.dumps(tool_evidence, indent=2, sort_keys=True),
+        })
+        if isinstance(raw_explanation, DiagnosisExplanation):
+            text = raw_explanation.explanation.strip()
+        elif isinstance(raw_explanation, dict):
+            text = str(raw_explanation.get("explanation", "")).strip()
+        elif isinstance(raw_explanation, str):
+            text = raw_explanation.strip()
+        else:
+            text = ""
+        if text:
+            explanation = text
+            explanation_status = "ok"
+    except Exception:
+        explanation = None
+        explanation_status = "unavailable"
+
+    return RuleExplainedDiagnosis(
+        cause=rule_result.cause,
+        action=rule_result.action,
+        evidence=list(rule_result.evidence),
+        confidence=rule_result.confidence,
+        explanation=explanation,
+        explanation_status=explanation_status,
+        decision_source="rules",
+    )
