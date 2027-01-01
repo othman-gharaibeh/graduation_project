@@ -38,7 +38,9 @@ class IncidentStore:
                         state TEXT NOT NULL,
                         created_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL,
-                        model_id TEXT NOT NULL DEFAULT '{DEFAULT_MODEL_ID}'
+                        model_id TEXT NOT NULL DEFAULT '{DEFAULT_MODEL_ID}',
+                        fingerprint TEXT,
+                        starts_at TEXT
                     )
                     """
                 )
@@ -51,6 +53,21 @@ class IncidentStore:
                         "ALTER TABLE incidents ADD COLUMN model_id TEXT "
                         f"NOT NULL DEFAULT '{DEFAULT_MODEL_ID}'"
                     )
+                if "fingerprint" not in columns:
+                    connection.execute(
+                        "ALTER TABLE incidents ADD COLUMN fingerprint TEXT"
+                    )
+                if "starts_at" not in columns:
+                    connection.execute(
+                        "ALTER TABLE incidents ADD COLUMN starts_at TEXT"
+                    )
+                connection.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_dedup
+                    ON incidents (fingerprint, starts_at)
+                    WHERE fingerprint IS NOT NULL AND starts_at IS NOT NULL
+                    """
+                )
 
                 rows = connection.execute(
                     "SELECT incident_id, alert_payload, state, model_id FROM incidents"
@@ -94,6 +111,8 @@ class IncidentStore:
         payload: Dict[str, Any],
         state: Optional[Dict[str, Any]] = None,
         model_id: str = DEFAULT_MODEL_ID,
+        fingerprint: Optional[str] = None,
+        starts_at: Optional[str] = None,
     ) -> None:
         now = utc_now()
         stored_payload = dict(payload)
@@ -103,13 +122,15 @@ class IncidentStore:
         labels.setdefault("model_id", model_id)
         stored_state = dict(state or {})
         stored_state.setdefault("model_id", model_id)
+        dedup_fp = fingerprint if isinstance(fingerprint, str) and fingerprint else None
+        dedup_start = starts_at if isinstance(starts_at, str) and starts_at else None
         with self._lock, closing(self._connect()) as connection:
             connection.execute(
                 """
                 INSERT INTO incidents (
                     incident_id, status, alert_payload, state, created_at, updated_at,
-                    model_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    model_id, fingerprint, starts_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     incident_id,
@@ -119,9 +140,29 @@ class IncidentStore:
                     now,
                     now,
                     model_id,
+                    dedup_fp,
+                    dedup_start,
                 ),
             )
             connection.commit()
+
+    def get_by_dedup_key(
+        self,
+        fingerprint: str,
+        starts_at: str,
+    ) -> Optional[Dict[str, Any]]:
+        if not fingerprint or not starts_at:
+            return None
+        with self._lock, closing(self._connect()) as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM incidents
+                WHERE fingerprint = ? AND starts_at = ?
+                LIMIT 1
+                """,
+                (fingerprint, starts_at),
+            ).fetchone()
+        return self._serialize(row) if row else None
 
     def update(
         self,

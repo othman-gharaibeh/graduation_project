@@ -2,6 +2,7 @@ import asyncio
 import hmac
 import json
 import logging
+import sqlite3
 import time
 import urllib.error
 import urllib.request
@@ -28,6 +29,7 @@ logging.basicConfig(
 
 from app.config import (
     APPROVAL_API_TOKEN,
+    AUTH_DATABASE,
     CONFIDENCE_THRESHOLD,
     DEFAULT_MODEL_ID,
     FEEDBACK_DATABASE,
@@ -41,7 +43,9 @@ from app.config import (
     MONITORING_WINDOW_SIZE,
     OLLAMA_BASE_URL,
     OLLAMA_MODEL,
+    WEBHOOK_API_TOKEN,
 )
+from app.auth import AuthStore
 from app.incidents import IncidentStore
 from app.inference import embed_image_for_model, predict_image_for_model
 from app.calibration import TemperatureCalibration
@@ -55,6 +59,7 @@ from app.workflow import mlops_graph
 
 incident_store = IncidentStore(INCIDENT_DATABASE)
 feedback_store = FeedbackStore(FEEDBACK_DATABASE, FLAGGED_IMAGE_DIRECTORY)
+auth_store = AuthStore(AUTH_DATABASE)
 prediction_monitor = PredictionMonitor(
     INCIDENT_DATABASE,
     window_size=MONITORING_WINDOW_SIZE,
@@ -267,7 +272,12 @@ def ensure_checkpoint_model_id(
 
 
 @app.post("/webhook/alertmanager")
-async def alertmanager_webhook(request: Request, background_tasks: BackgroundTasks):
+async def alertmanager_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    x_webhook_token: Optional[str] = Header(default=None),
+):
+    require_webhook_token(x_webhook_token)
     payload = await request.json()
     if not isinstance(payload, dict) or not isinstance(payload.get("alerts"), list):
         raise HTTPException(status_code=422, detail="Alert payload must contain an alerts list")
@@ -291,16 +301,60 @@ async def alertmanager_webhook(request: Request, background_tasks: BackgroundTas
         normalized_alert = dict(alert)
         normalized_alert["labels"] = dict(labels)
         normalized_alert["labels"]["model_id"] = model_id
-        prepared_alerts.append((normalized_alert, model_id))
+        fingerprint = alert.get("fingerprint")
+        starts_at = alert.get("startsAt")
+        dedup_fp = fingerprint if isinstance(fingerprint, str) and fingerprint else None
+        dedup_start = starts_at if isinstance(starts_at, str) and starts_at else None
+        prepared_alerts.append((normalized_alert, model_id, dedup_fp, dedup_start))
 
     incidents = []
-    for alert, model_id in prepared_alerts:
+    deduplicated = []
+    for alert, model_id, fingerprint, starts_at in prepared_alerts:
+        if fingerprint and starts_at:
+            existing = incident_store.get_by_dedup_key(fingerprint, starts_at)
+            if existing is not None:
+                incidents.append(existing["incident_id"])
+                deduplicated.append(existing["incident_id"])
+                continue
         incident_id = str(uuid.uuid4())
-        incidents.append(incident_id)
         state = initial_incident_state(incident_id, alert)
-        incident_store.create(incident_id, alert, state, model_id=model_id)
+        try:
+            incident_store.create(
+                incident_id,
+                alert,
+                state,
+                model_id=model_id,
+                fingerprint=fingerprint,
+                starts_at=starts_at,
+            )
+        except sqlite3.IntegrityError:
+            existing = (
+                incident_store.get_by_dedup_key(fingerprint, starts_at)
+                if fingerprint and starts_at
+                else None
+            )
+            if existing is not None:
+                incidents.append(existing["incident_id"])
+                deduplicated.append(existing["incident_id"])
+                continue
+            raise
+        incidents.append(incident_id)
         background_tasks.add_task(trigger_langgraph, incident_id, alert, state)
-    return {"status": "Alerts acknowledged", "incident_ids": incidents}
+    return {
+        "status": "Alerts acknowledged",
+        "incident_ids": incidents,
+        "deduplicated_incident_ids": deduplicated,
+    }
+
+
+def require_webhook_token(token: Optional[str]) -> None:
+    if not WEBHOOK_API_TOKEN:
+        return
+    if token is None or not hmac.compare_digest(
+        token.encode("utf-8"),
+        WEBHOOK_API_TOKEN.encode("utf-8"),
+    ):
+        raise HTTPException(status_code=401, detail="Invalid or missing webhook token")
 
 
 def require_api_token(token: Optional[str]) -> None:
@@ -316,25 +370,105 @@ def require_api_token(token: Optional[str]) -> None:
         raise HTTPException(status_code=401, detail="Invalid or missing API token")
 
 
+def require_auth(
+    x_api_token: Optional[str],
+    authorization: Optional[str],
+    required_role: Optional[str] = None,
+) -> dict[str, str]:
+    actor_info: Optional[dict[str, str]] = None
+    if authorization and authorization.lower().startswith("bearer "):
+        raw_token = authorization[7:].strip()
+        session = auth_store.verify_session(raw_token)
+        if session is None:
+            raise HTTPException(status_code=401, detail="Invalid or expired session token")
+        actor_info = {"actor": session["username"], "role": session["role"]}
+    elif x_api_token is not None:
+        require_api_token(x_api_token)
+        actor_info = {"actor": "api-token", "role": "operator"}
+    else:
+        if not APPROVAL_API_TOKEN:
+            raise HTTPException(
+                status_code=503,
+                detail="Incident API is disabled until MLOPS_API_TOKEN is configured",
+            )
+        raise HTTPException(status_code=401, detail="Invalid or missing API token")
+
+    if required_role == "operator" and actor_info["role"] != "operator":
+        raise HTTPException(
+            status_code=403,
+            detail="Operator role is required for this action",
+        )
+    return actor_info
+
+
+@app.post("/auth/login")
+async def login(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=422, detail="Login payload must be an object")
+    username = body.get("username")
+    password = body.get("password")
+    if not isinstance(username, str) or not isinstance(password, str):
+        raise HTTPException(status_code=422, detail="Username and password are required")
+    session = auth_store.authenticate_user(username, password)
+    if session is None:
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    return session
+
+
+@app.get("/audit/logs")
+async def get_audit_logs(
+    limit: int = Query(default=100, ge=1, le=500),
+    x_api_token: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    require_auth(x_api_token, authorization, required_role="viewer")
+    return {"events": auth_store.list_audit_events(limit)}
+
+
 @app.post("/webhook/approve/{incident_id}")
 async def approve_remediation(
     incident_id: str,
     background_tasks: BackgroundTasks,
     x_api_token: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
 ):
-    require_api_token(x_api_token)
+    actor_info = require_auth(x_api_token, authorization, required_role="operator")
     incident = incident_store.get(incident_id)
     if incident is None:
+        auth_store.record_audit_event(
+            incident_id=incident_id,
+            action="approve",
+            actor=actor_info["actor"],
+            role=actor_info["role"],
+            outcome="not_found",
+        )
         raise HTTPException(status_code=404, detail="Incident not found")
     if not incident_store.claim_approval(incident_id):
         incident = incident_store.get(incident_id)
         status = incident["status"] if incident else "not found"
+        auth_store.record_audit_event(
+            incident_id=incident_id,
+            action="approve",
+            actor=actor_info["actor"],
+            role=actor_info["role"],
+            outcome="conflict",
+            detail=f"status={status}",
+        )
         raise HTTPException(
             status_code=409,
             detail=f"Incident cannot be approved from status '{status}'",
         )
     incident = incident_store.get(incident_id)
     mlflow_run_id = _record_incident_decision(incident, "incident_approved", "approved")
+    auth_store.record_audit_event(
+        incident_id=incident_id,
+        action="approve",
+        actor=actor_info["actor"],
+        role=actor_info["role"],
+        outcome="approved",
+        detail=f"mlflow_run_id={mlflow_run_id}" if mlflow_run_id else None,
+    )
     background_tasks.add_task(resume_langgraph, incident_id)
     return {
         "status": "Remediation approved",
@@ -347,20 +481,44 @@ async def approve_remediation(
 async def reject_remediation(
     incident_id: str,
     x_api_token: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
 ):
-    require_api_token(x_api_token)
+    actor_info = require_auth(x_api_token, authorization, required_role="operator")
     incident = incident_store.get(incident_id)
     if incident is None:
+        auth_store.record_audit_event(
+            incident_id=incident_id,
+            action="reject",
+            actor=actor_info["actor"],
+            role=actor_info["role"],
+            outcome="not_found",
+        )
         raise HTTPException(status_code=404, detail="Incident not found")
     if not incident_store.claim_rejection(incident_id):
         incident = incident_store.get(incident_id)
         status = incident["status"] if incident else "not found"
+        auth_store.record_audit_event(
+            incident_id=incident_id,
+            action="reject",
+            actor=actor_info["actor"],
+            role=actor_info["role"],
+            outcome="conflict",
+            detail=f"status={status}",
+        )
         raise HTTPException(
             status_code=409,
             detail=f"Incident cannot be rejected from status '{status}'",
         )
     incident = incident_store.get(incident_id)
     mlflow_run_id = _record_incident_decision(incident, "incident_rejected", "rejected")
+    auth_store.record_audit_event(
+        incident_id=incident_id,
+        action="reject",
+        actor=actor_info["actor"],
+        role=actor_info["role"],
+        outcome="rejected",
+        detail=f"mlflow_run_id={mlflow_run_id}" if mlflow_run_id else None,
+    )
     return {
         "status": "Remediation rejected",
         "incident_id": incident_id,
@@ -392,8 +550,9 @@ def _record_incident_decision(
 async def get_mlflow_runs(
     limit: int = Query(default=100, ge=1, le=500),
     x_api_token: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
 ):
-    require_api_token(x_api_token)
+    require_auth(x_api_token, authorization, required_role="viewer")
     try:
         return {"runs": list_mlflow_runs(limit)}
     except Exception as exc:
@@ -408,8 +567,9 @@ async def get_mlflow_runs(
 async def list_feedback_cases(
     limit: int = Query(default=100, ge=1, le=1000),
     x_api_token: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
 ):
-    require_api_token(x_api_token)
+    require_auth(x_api_token, authorization, required_role="viewer")
     return {"cases": feedback_store.list_cases(limit)}
 
 
@@ -418,8 +578,9 @@ async def label_feedback_case(
     case_id: str,
     request: Request,
     x_api_token: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
 ):
-    require_api_token(x_api_token)
+    actor_info = require_auth(x_api_token, authorization, required_role="operator")
     body = await request.json()
     label = body.get("label") if isinstance(body, dict) else None
     if not isinstance(label, str):
@@ -430,6 +591,14 @@ async def label_feedback_case(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if case is None:
         raise HTTPException(status_code=404, detail="Feedback case not found")
+    auth_store.record_audit_event(
+        incident_id=case.get("incident_id"),
+        action="label_feedback_case",
+        actor=actor_info["actor"],
+        role=actor_info["role"],
+        outcome="labelled",
+        detail=f"case_id={case_id}",
+    )
     return case
 
 
@@ -687,8 +856,9 @@ async def infer_image(
 async def get_monitoring_status(
     model_id: str = Query(default=DEFAULT_MODEL_ID),
     x_api_token: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
 ):
-    require_api_token(x_api_token)
+    require_auth(x_api_token, authorization, required_role="viewer")
     try:
         model_config = model_registry.get(model_id)
     except UnknownModelError as exc:
@@ -715,8 +885,9 @@ async def get_monitoring_status(
 async def list_incidents(
     limit: int = Query(default=100, ge=1, le=1000),
     x_api_token: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
 ):
-    require_api_token(x_api_token)
+    require_auth(x_api_token, authorization, required_role="viewer")
     return {"incidents": incident_store.list_all(limit)}
 
 
@@ -724,8 +895,9 @@ async def list_incidents(
 async def get_incident(
     incident_id: str,
     x_api_token: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
 ):
-    require_api_token(x_api_token)
+    require_auth(x_api_token, authorization, required_role="viewer")
     incident = incident_store.get(incident_id)
     if incident is None:
         raise HTTPException(status_code=404, detail="Incident not found")

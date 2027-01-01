@@ -11,13 +11,9 @@ own servers. Stack: FastAPI, LangGraph, LangChain/Ollama, TensorFlow/Keras,
 MLflow, SQLite, Streamlit. Use Python 3.11.9 (a run with 3.14 failed).
 
 ## Where the last agent stopped
-Branch `stage-4` in `C:\Users\othma\Desktop\copy`. Stage 3 verification
-(plain-head confirmation, single Flowers frozen-test score of 91.63%, and
-modality-mismatch guard test) is committed on `stage-3` (`77eac8a`). Stage 4
-(read-only tools, diagnosis agent with untrusted-input isolation, rules-only
-baseline, 40 committed dev/holdout scenarios, 3× Ollama `llama3.1:latest`
-evaluation, and `docs/evaluation.md`) is complete on `stage-4`. Stopped for
-Stage 4 review before starting Stage 5.
+Branch `stage-5` in `C:\Users\othma\Desktop\copy`. All Stage 5 items are
+implemented, tested (`Ran 71 tests in 21.955s`, `OK`), and committed on
+`stage-5`. Stopped for final Stage 5 review.
 
 ## Before changing anything
 1. Read `docs/stage2_detection_evaluation.md` and `docs/stage3_start.md`.
@@ -81,10 +77,28 @@ Stage 4 review before starting Stage 5.
     action / 66.7% combined / 66.7% injection resistance / 100.0% unknown /
     3.54 s latency vs rules baseline 100.0% / 0.02 ms. Zero policy violations
     across all 120 v4 trials. Report in `docs/evaluation.md`.
+  - Pre-Stage-5 finalization (`0a43708`): untracked `mlflow.db` from Git and
+    ignored `*.db` / images / models; updated `docs/evaluation.md` with
+    holdout disclosures; added `diagnose_with_rules_and_explanation()` so rules
+    decide cause and action, LLM only explains without raw alert text, and
+    Ollama outages fall back cleanly to the rule decision.
+- Stage 5 (on branch `stage-5`):
+  - Alert deduplication by `(fingerprint, startsAt)` via SQLite unique partial
+    index (`app/incidents.py`, `app/api.py`).
+  - Separate `MLOPS_WEBHOOK_TOKEN` (`X-Webhook-Token`) enforced on
+    `/webhook/alertmanager` when configured (`app/config.py`, `app/api.py`).
+  - User accounts with stdlib `scrypt` salted password hashes (never plain
+    passwords), SHA-256 hashed session tokens, `operator` / `viewer` RBAC,
+    `POST /auth/login`, and approval audit log (`GET /audit/logs`) in
+    `app/auth.py` and `app/api.py`.
+  - `Dockerfile`, `.dockerignore`, `docker-compose.yml`, and
+    `.github/workflows/ci.yml` excluding `.env`, databases, models, and images.
+  - Offline tests in `tests/test_stage5.py`.
+- Last test run (`.venv\Scripts\python.exe`, Python 3.11.9): 71 passed (`OK`).
 - The live Streamlit and Ollama workflow has not been verified.
 
-## Next: Stage 4 review
-1. Wait for user review/approval of Stage 4 before starting Stage 5.
+## Next: Stage 5 review
+1. Wait for user review/approval of Stage 5.
 
 ## Later, one stage at a time
 **Stage 4:** give the diagnosis agent read-only tools (prediction stats, model

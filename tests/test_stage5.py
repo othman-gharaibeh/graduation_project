@@ -1,0 +1,232 @@
+import sqlite3
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+import app.api as api
+import app.mlflow_events as mlflow_events
+from app.auth import AuthStore, hash_password, verify_password
+from app.incidents import IncidentStore
+from app.workflow import (
+    MonitoringExtraction,
+    RemediationPlan,
+    RootCauseExtraction,
+    create_mlops_graph,
+)
+from tests.test_support import isolated_directory
+
+
+class PasswordAndAuthStoreTests(unittest.TestCase):
+    def test_password_hashes_are_salted_and_never_store_plaintext(self):
+        secret = "correct-horse-battery-staple"
+        first_hash = hash_password(secret)
+        second_hash = hash_password(secret)
+
+        self.assertTrue(first_hash.startswith("scrypt$"))
+        self.assertNotEqual(first_hash, second_hash)
+        self.assertNotIn(secret, first_hash)
+        self.assertTrue(verify_password(secret, first_hash))
+        self.assertFalse(verify_password("wrong-password", first_hash))
+
+        with isolated_directory() as root:
+            db_path = root / "auth.db"
+            store = AuthStore(db_path)
+            store.create_user("alice", secret, "operator")
+
+            conn = sqlite3.connect(db_path)
+            try:
+                stored_pw = conn.execute(
+                    "SELECT password_hash FROM users WHERE username = 'alice'"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            self.assertNotIn(secret, stored_pw)
+            self.assertTrue(stored_pw.startswith("scrypt$"))
+
+            session = store.authenticate_user("alice", secret)
+            self.assertIsNotNone(session)
+            self.assertEqual(session["role"], "operator")
+
+            conn = sqlite3.connect(db_path)
+            try:
+                stored_token_hash = conn.execute(
+                    "SELECT token_hash FROM sessions"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            self.assertNotEqual(stored_token_hash, session["access_token"])
+            self.assertIsNotNone(store.verify_session(session["access_token"]))
+            self.assertIsNone(store.authenticate_user("alice", "wrong-password"))
+
+
+class Stage5ApiSecurityTests(unittest.TestCase):
+    def setUp(self):
+        self.directory_context = isolated_directory()
+        self.root = self.directory_context.__enter__()
+        self.original_store = api.incident_store
+        self.original_graph = api.mlops_graph
+        self.original_auth = api.auth_store
+
+        api.incident_store = IncidentStore(self.root / "incidents.db")
+        api.mlops_graph = create_mlops_graph(self.root / "checkpoints.db")
+        api.auth_store = AuthStore(self.root / "auth.db")
+        api.auth_store.create_user("op_user", "operator-pass-123", "operator")
+        api.auth_store.create_user("view_user", "viewer-pass-123", "viewer")
+
+        self.tracking_uri = f"sqlite:///{(self.root / 'mlflow.db').as_posix()}"
+        self.patches = [
+            patch.object(api, "APPROVAL_API_TOKEN", "approval-token-secret"),
+            patch.object(api, "WEBHOOK_API_TOKEN", "webhook-token-secret"),
+            patch.object(mlflow_events, "MLFLOW_TRACKING_URI", self.tracking_uri),
+        ]
+        for active_patch in self.patches:
+            active_patch.start()
+
+        self.client = TestClient(api.app)
+        self.client.__enter__()
+
+    def tearDown(self):
+        self.client.__exit__(None, None, None)
+        api.incident_store = self.original_store
+        api.mlops_graph = self.original_graph
+        api.auth_store = self.original_auth
+        from mlflow.tracking import MlflowClient
+
+        tracking_client = MlflowClient(tracking_uri=self.tracking_uri)
+        tracking_client._tracking_client.store._dispose_engine()
+        for active_patch in reversed(self.patches):
+            active_patch.stop()
+        self.directory_context.__exit__(None, None, None)
+
+    def _login(self, username: str, password: str) -> dict[str, str]:
+        response = self.client.post(
+            "/auth/login",
+            json={"username": username, "password": password},
+        )
+        self.assertEqual(response.status_code, 200)
+        return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+    def test_separate_webhook_token_and_alert_deduplication(self):
+        payload = {
+            "alerts": [{
+                "status": "firing",
+                "fingerprint": "fp-flowers-drift-1",
+                "startsAt": "2027-01-01T10:00:00Z",
+                "labels": {"alertname": "embedding_drift", "model_id": "flowers"},
+            }]
+        }
+        # Missing token and wrong/API token must both fail
+        self.assertEqual(
+            self.client.post("/webhook/alertmanager", json=payload).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/webhook/alertmanager",
+                headers={"X-Webhook-Token": "approval-token-secret"},
+                json=payload,
+            ).status_code,
+            401,
+        )
+
+        with (
+            patch("app.workflow.monitoring_chain") as m_chain,
+            patch("app.workflow.rca_chain") as r_chain,
+            patch("app.workflow.remediation_chain") as rem_chain,
+        ):
+            m_chain.invoke.return_value = MonitoringExtraction(
+                incident_type="data_drift",
+                severity="warning",
+            )
+            r_chain.invoke.return_value = RootCauseExtraction(
+                root_cause_summary="test",
+                recommended_action="manual",
+            )
+            rem_chain.invoke.return_value = RemediationPlan(action_name="manual")
+
+            first = self.client.post(
+                "/webhook/alertmanager",
+                headers={"X-Webhook-Token": "webhook-token-secret"},
+                json=payload,
+            )
+            second = self.client.post(
+                "/webhook/alertmanager",
+                headers={"X-Webhook-Token": "webhook-token-secret"},
+                json=payload,
+            )
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        first_id = first.json()["incident_ids"][0]
+        self.assertEqual(second.json()["incident_ids"], [first_id])
+        self.assertEqual(second.json()["deduplicated_incident_ids"], [first_id])
+        self.assertEqual(len(api.incident_store.list_all()), 1)
+
+    def test_roles_and_approval_audit_log(self):
+        viewer_headers = self._login("view_user", "viewer-pass-123")
+        operator_headers = self._login("op_user", "operator-pass-123")
+
+        api.incident_store.create(
+            "inc-role-1",
+            {"labels": {"alertname": "drift", "model_id": "flowers"}},
+            {"incident_type": "data_drift"},
+            model_id="flowers",
+        )
+        api.incident_store.update("inc-role-1", "awaiting_approval")
+
+        # Viewer can read incidents and audit logs
+        self.assertEqual(
+            self.client.get("/incidents", headers=viewer_headers).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.get("/audit/logs", headers=viewer_headers).status_code,
+            200,
+        )
+        # Viewer cannot approve or reject
+        self.assertEqual(
+            self.client.post(
+                "/webhook/reject/inc-role-1",
+                headers=viewer_headers,
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            api.incident_store.get("inc-role-1")["status"],
+            "awaiting_approval",
+        )
+
+        # Operator can reject and decision is recorded in audit log
+        rejected = self.client.post(
+            "/webhook/reject/inc-role-1",
+            headers=operator_headers,
+        )
+        self.assertEqual(rejected.status_code, 200)
+        audit = self.client.get("/audit/logs", headers=viewer_headers)
+        self.assertEqual(audit.status_code, 200)
+        events = audit.json()["events"]
+        self.assertTrue(
+            any(
+                e["incident_id"] == "inc-role-1"
+                and e["actor"] == "op_user"
+                and e["role"] == "operator"
+                and e["action"] == "reject"
+                and e["outcome"] == "rejected"
+                for e in events
+            )
+        )
+
+    def test_dockerignore_and_gitignore_exclude_secrets_dbs_models_images(self):
+        project_root = Path(__file__).resolve().parent.parent
+        dockerignore = (project_root / ".dockerignore").read_text(encoding="utf-8")
+        gitignore = (project_root / ".gitignore").read_text(encoding="utf-8")
+        for pattern in (".env", "*.db", "models/", "data/"):
+            self.assertIn(pattern, dockerignore)
+        for pattern in (".env", "*.db", "mlflow.db", "*.jpg", "*.png"):
+            self.assertIn(pattern, gitignore)
+
+
+if __name__ == "__main__":
+    unittest.main()
