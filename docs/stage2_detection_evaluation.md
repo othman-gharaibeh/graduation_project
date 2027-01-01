@@ -105,3 +105,8 @@ Valid cross-domain wrong-type thresholds were not retuned from flower/X-ray
 windows. Fracture used a clean-vs-clean embedding AUC threshold of 0.675474;
 Flowers used 0.668812. Invalid bytes use input validation separately and are
 not included in the valid cross-domain result.
+
+Fracture accuracy figures and drift false-alarm estimates are invalid or
+optimistic: `models/test` has 289 exact hash overlaps across reconstructed
+training/test lists. Fracture is no longer evaluated or retrained; it remains
+only as a pipeline demonstration.

@@ -49,6 +49,11 @@ configuration builds any allowed argument list. Image inference never trains
 a model. The Flowers training script writes a candidate for review and does
 not change the serving model path.
 
+Fracture accuracy and drift false-alarm estimates are not independent:
+`models/test` has 289 exact hash overlaps across reconstructed training/test
+lists. Fracture remains in the pipeline only as a demo; retraining and
+promotion are disabled and drift incidents require manual handling.
+
 The demo console at `streamlit run app/demo.py` shows service readiness, the
 incident queue, synthetic drift/modality alerts, manual decisions, and
 authenticated MLflow runs. Start the API first and set `MLOPS_API_TOKEN` in
@@ -56,7 +61,7 @@ both processes. The API protects incidents, decisions, and run listing with the
 `X-API-Token` header.
 
 For browser-independent acceptance checks, run `python -m unittest discover
--s tests`. The live `python scripts/e2e_demo.py` sequence needs the API,
+-s tests`. The live `python -m scripts.e2e_demo` sequence needs the API,
 Ollama, and MLflow available; it rejects a synthetic drift incident, manually
 approves a modality mismatch, then checks the corresponding MLflow event tags.
 The deterministic tests use isolated SQLite files and mocked LLM chains, and do

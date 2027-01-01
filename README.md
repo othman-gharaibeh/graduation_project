@@ -98,6 +98,13 @@ mean `fracture`, while unknown IDs are rejected. The first-window baseline and
 thresholds are still prototype settings and should be calibrated on
 representative data. Accuracy monitoring requires ground-truth labels.
 
+**Fracture validation warning:** Fracture accuracy figures are invalid for
+promotion and clinical performance claims. The `models/test` directory has
+289 exact hash overlaps across reconstructed training/test lists, plus
+near-duplicate augmented pairs. The fracture drift false-alarm rate is also
+not an independent estimate and may be optimistic. Fracture is retained only
+as a pipeline demo; it cannot be retrained or promoted.
+
 Model definitions live in [`config/models/`](config/models/), one YAML file
 per model. Each config declares its ID, model and reference-set paths, class
 names, input size, thresholds, allowed actions, retraining method, adapter,
@@ -113,10 +120,10 @@ It downloads the dataset and pretrained weights, retains the archive's
 `LICENSE.txt` (CC BY 2.0 attribution notice), and logs a `model_id=flowers`
 MLflow run. Data and weights are ignored by Git. The output is a candidate
 under `models/flowers/candidates/`; the configured serving path remains
-inactive until an operator manually promotes the candidate. Flowers has no
-incident-triggered retraining action. The dataset reference path is configured
-for future monitoring work; the current monitor still uses its prediction
-window baseline.
+inactive until an operator manually promotes the candidate. Flowers allows
+incident-triggered classifier-head retraining candidates (via
+`retrain_candidate` after human approval); it never promotes automatically.
+The dataset reference path is configured for Stage 2 embedding monitoring.
 
 Run the Streamlit operator console after starting the API:
 
@@ -128,27 +135,31 @@ The console shows health, prediction monitoring, incidents, synthetic
 drift/modality alerts, manual approve/reject controls, and MLflow runs. For a
 live end-to-end sequence with
 the configured API and Ollama, set the token and run
-`python scripts/e2e_demo.py`. See [the architecture overview](docs/architecture.md)
+`python -m scripts.e2e_demo`. See [the architecture overview](docs/architecture.md)
 for the workflow diagram and deterministic test instructions.
 
 ## Fine-tuning safety
 
 The incident workflow pauses before remediation and accepts only a server
 configured action name after approval. It builds the execution argument list
-from the model's YAML config; no command or path from the LLM is executed. The
-fracture drift action performs Keras Dense-layer LoRA training using the
-configured `fracture_model.keras.zip` base model and two-class image dataset.
-It writes a candidate under `models/candidates/` and logs `model_id` with the
-training run. It never overwrites or deploys the base model. Review and
-evaluate candidates before any manual promotion.
+from the model's YAML config; no command or path from the LLM is executed.
+Fracture is a pipeline demo only: it has no retraining or promotion action,
+and drift incidents remain manual. The LoRA script is disabled for fracture.
+Flowers permits a classifier-head retraining candidate. Feedback retraining
+uses labelled Flowers features plus original frozen-manifest training features,
+never frozen-test features:
+`python -m scripts.train_flowers_feedback --incident <incident_id>`.
+Review candidates with
+`python -m scripts.promote_flowers --candidate <path>`, and promote only with
+`--promote` after the gate passes. Promotion requires higher frozen-test
+accuracy and no class recall worse than the current model. MLflow aliases
+`current` and `candidate` are used; rollback with
+`python -m scripts.rollback_flowers --version <registered-model-version>`.
 
-The provided dataset directory is named `models/test`; the training command
-uses a deterministic, per-class 80/20 split from that directory. MLflow logs
-to the local SQLite tracker and stores run artifacts under `mlartifacts/local_runs`
-by default. The validation split is not an independent test evaluation, so its
-metrics must not be used to claim unbiased model performance. Configure
-`MLOPS_TRAINING_DATA_DIRECTORY` to a dedicated training dataset before
-production use.
+The legacy fracture dataset directory is named `models/test`; it is not an
+independent test set (289 exact hash overlaps across reconstructed splits),
+and fracture retraining is disabled. MLflow logs to the local SQLite tracker
+and stores run artifacts under `mlartifacts/local_runs` by default.
 
 Routing-service restarts are intentionally manual. The application does not
 execute LLM-generated shell commands.
