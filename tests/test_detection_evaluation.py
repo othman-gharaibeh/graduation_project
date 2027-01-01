@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 
 from scripts.evaluate_detection import _cross_source_for_model
 
@@ -6,12 +7,12 @@ from scripts.evaluate_detection import _cross_source_for_model
 class DetectionEvaluationTests(unittest.TestCase):
     def test_cross_domain_sources_are_model_specific(self):
         self.assertEqual(
-            str(_cross_source_for_model("fracture")),
-            "data\\flower_photos",
+            _cross_source_for_model("fracture"),
+            Path("data") / "flower_photos",
         )
         self.assertEqual(
-            str(_cross_source_for_model("flowers")),
-            "models\\test",
+            _cross_source_for_model("flowers"),
+            Path("models") / "test",
         )
 
     def test_unknown_model_has_no_cross_domain_source(self):
