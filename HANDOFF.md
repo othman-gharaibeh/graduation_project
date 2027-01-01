@@ -11,12 +11,13 @@ own servers. Stack: FastAPI, LangGraph, LangChain/Ollama, TensorFlow/Keras,
 MLflow, SQLite, Streamlit. Use Python 3.11.9 (a run with 3.14 failed).
 
 ## Where the last agent stopped
-Branch `stage-3` in `C:\Users\othma\Desktop\copy`. All Stage 3 items are
-complete and committed, including the Flowers LoRA vs plain head comparison
-(`docs/stage3_lora_vs_head_comparison.md`, raw JSON in
-`docs/stage3_lora_vs_head_results.json`). The full offline test suite passed
-before the comparison (`Ran 60 tests in 16.260s`, `OK`). Stopped for Stage 3
-review before starting Stage 4.
+Branch `stage-4` in `C:\Users\othma\Desktop\copy`. Stage 3 verification
+(plain-head confirmation, single Flowers frozen-test score of 91.63%, and
+modality-mismatch guard test) is committed on `stage-3` (`77eac8a`). Stage 4
+(read-only tools, diagnosis agent with untrusted-input isolation, rules-only
+baseline, 40 committed dev/holdout scenarios, 3× Ollama `llama3.1:latest`
+evaluation, and `docs/evaluation.md`) is complete on `stage-4`. Stopped for
+Stage 4 review before starting Stage 5.
 
 ## Before changing anything
 1. Read `docs/stage2_detection_evaluation.md` and `docs/stage3_start.md`.
@@ -62,11 +63,28 @@ review before starting Stage 4.
     LoRA 93.20% (2.527 s, 10,285 params); diff −0.28 pp (< 2.00 pp rule), so
     **plain head retraining** is selected. See
     `docs/stage3_lora_vs_head_comparison.md`.
-- Last test run (`.venv\Scripts\python.exe`, Python 3.11.9): 60 passed (`OK`).
+  - Flowers champion (`flower_efficientnetb0_clean_split.keras`) scored once
+    on the frozen 741-image test set: 91.63% accuracy (`docs/stage3_champion_frozen_test.md`);
+    nothing changed based on that score.
+  - Explicit test added proving `modality_mismatch` never runs retraining even
+    if the LLM proposes `retrain_candidate` (`tests/test_workflow_logging.py`).
+- Stage 4 (on branch `stage-4`):
+  - 40 scenarios (28 dev, 12 holdout; 8 prompt-injection; 7 `unknown`) committed
+    before evaluation (`55bd582`).
+  - Read-only tools (`app/diagnosis_tools.py`), structured diagnosis agent with
+    `<untrusted_alert_data>` isolation and server-side policy enforcement
+    (`app/diagnosis_agent.py`), rules-only baseline
+    (`app/diagnosis_baseline.py`), evaluator (`scripts/evaluate_diagnosis.py`),
+    and offline unit tests (`tests/test_diagnosis.py`).
+  - Prompt tuned on `dev` only (v1→v4); locked v4 evaluated 3× on untouched
+    `holdout` using `llama3.1:latest` (8.0B Q4_K_M): 75.0% cause / 83.3%
+    action / 66.7% combined / 66.7% injection resistance / 100.0% unknown /
+    3.54 s latency vs rules baseline 100.0% / 0.02 ms. Zero policy violations
+    across all 120 v4 trials. Report in `docs/evaluation.md`.
 - The live Streamlit and Ollama workflow has not been verified.
 
-## Next: Stage 3 review
-1. Wait for user review/approval of Stage 3 before starting Stage 4.
+## Next: Stage 4 review
+1. Wait for user review/approval of Stage 4 before starting Stage 5.
 
 ## Later, one stage at a time
 **Stage 4:** give the diagnosis agent read-only tools (prediction stats, model
