@@ -16,5 +16,6 @@ reference_set: data/flower_photos
 allowed_actions: []
 retraining_method: keras_dense_head
 keep_flagged_images: false
+temperature: 1.0
 adapter: efficientnet_b0
 embedding_layer: flower_classifier

@@ -39,6 +39,7 @@ class ModelConfig:
     keep_flagged_images: bool
     adapter: str
     embedding_layer: str
+    temperature: float
 
 
 class ModelRegistry:
@@ -180,6 +181,13 @@ class ModelRegistry:
         keep_flagged_images = raw.get("keep_flagged_images", False)
         if not isinstance(keep_flagged_images, bool):
             raise ValueError(f"keep_flagged_images must be boolean in {path}")
+        temperature = raw.get("temperature", 1.0)
+        if (
+            type(temperature) not in (int, float)
+            or temperature <= 0
+            or not 0 < float(temperature) <= 100
+        ):
+            raise ValueError(f"temperature must be a positive number in {path}")
 
         return ModelConfig(
             id=model_id,
@@ -194,6 +202,7 @@ class ModelRegistry:
             keep_flagged_images=keep_flagged_images,
             adapter=raw.get("adapter", ""),
             embedding_layer=raw.get("embedding_layer", ""),
+            temperature=float(temperature),
         )
 
     @staticmethod

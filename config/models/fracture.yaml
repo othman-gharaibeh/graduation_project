@@ -13,5 +13,6 @@ allowed_actions:
   - retrain_candidate
 retraining_method: keras_dense_lora
 keep_flagged_images: false
+temperature: 1.0
 adapter: fracture_mobilenet
 embedding_layer: dense

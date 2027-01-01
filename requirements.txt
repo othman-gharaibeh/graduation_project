@@ -13,3 +13,4 @@ requests
 streamlit
 python-dotenv
 PyYAML>=6.0,<7
+scikit-learn==1.9.1
