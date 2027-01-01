@@ -43,6 +43,7 @@ from app.config import (
 from app.incidents import IncidentStore
 from app.inference import embed_image_for_model, predict_image_for_model
 from app.calibration import TemperatureCalibration
+from app.image_quality import measure_image_quality
 from app.mlflow_events import list_mlflow_runs, log_incident_event
 from app.model_config import UnknownModelError, model_registry
 from app.monitoring import PredictionMonitor
@@ -442,6 +443,10 @@ async def infer_image(
         raise HTTPException(status_code=400, detail="Image upload is empty")
     started_at = time.perf_counter()
     try:
+        image_quality = measure_image_quality(image_bytes)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Could not infer image: {exc}") from exc
+    try:
         class_probabilities = await asyncio.to_thread(
             predict_image_for_model,
             image_bytes,
@@ -496,6 +501,7 @@ async def infer_image(
         ),
         probabilities=class_probabilities,
         embedding=embedding,
+        image_quality=image_quality,
     )
     embedding_drift_status = None
     if embedding is not None:
@@ -516,6 +522,21 @@ async def infer_image(
                 "embedding_reference_drift",
             ]
         monitoring_status["embedding_drift"] = embedding_drift_status
+
+    quality_drift_status = prediction_monitor.score_quality_drift(
+        model_id,
+        model_version,
+        image_quality,
+    )
+    if quality_drift_status.get("drift_detected"):
+        monitoring_status["drift_detected"] = True
+        reasons = monitoring_status.setdefault("drift_reasons", [])
+        reasons.extend(
+            signal
+            for signal in ("brightness_drift", "sharpness_drift")
+            if signal not in reasons
+        )
+    monitoring_status["quality_drift"] = quality_drift_status
     incident_id = None
     confidence_threshold = thresholds["confidence"]
     low_confidence = confidence < confidence_threshold

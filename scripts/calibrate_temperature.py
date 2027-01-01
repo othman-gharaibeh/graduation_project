@@ -17,11 +17,11 @@ def main() -> int:
         description="Fit temperature scaling on a model validation set."
     )
     parser.add_argument("--model-id", required=True)
-    parser.add_argument("--validation-set", type=Path)
+    parser.add_argument("--validation-set", type=Path, required=True)
     args = parser.parse_args()
 
     config = model_registry.get(args.model_id)
-    validation_set = args.validation_set or config.reference_set
+    validation_set = args.validation_set
     if not validation_set.is_dir():
         raise SystemExit(
             f"Validation set directory not found: {validation_set}"

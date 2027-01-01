@@ -6,6 +6,31 @@ from tests.test_support import isolated_directory
 
 
 class PredictionMonitorTests(unittest.TestCase):
+    def test_reference_quality_stores_brightness_and_sharpness(self):
+        with isolated_directory() as directory:
+            monitor = PredictionMonitor(
+                directory / "monitoring.db",
+                window_size=20,
+            )
+            quality = [
+                {"brightness": float(index), "sharpness": float(100 + index)}
+                for index in range(200)
+            ]
+            result = monitor.set_reference_quality(
+                "fracture",
+                "fracture-v1",
+                quality,
+            )
+            self.assertEqual(result["model_id"], "fracture")
+            self.assertGreater(result["brightness_mean"], 0)
+            self.assertGreater(result["sharpness_std"], 0)
+            status = monitor.score_quality_drift(
+                "fracture",
+                "fracture-v1",
+                {"brightness": 500.0, "sharpness": 0.0},
+            )
+            self.assertTrue(status["drift_detected"])
+
     def test_embedding_reference_and_consecutive_drift(self):
         with isolated_directory() as directory:
             monitor = PredictionMonitor(

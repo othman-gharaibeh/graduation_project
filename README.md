@@ -83,9 +83,10 @@ by model and hourly time window.
 
 Use `python -m scripts.calibrate_temperature --model-id <id> --validation-set <path>`
 to fit temperature scaling on validation logits and update the model YAML.
-Use `python -m scripts.evaluate_detection --model-id <id> --limit 20` for an
-offline blurred/darkened/wrong-type report. This script is deterministic and
-does not download data or train a model.
+Use `python -m scripts.evaluate_detection --model-id <id> --window-size 20 --trials 100`
+for an offline blurred/darkened/wrong-type report. Corruption is applied before
+preprocessing. The script uses separate reference, threshold-tuning, and final
+test partitions and does not download data or train a model.
 
 Use `GET /monitoring/status?model_id=flowers` with `X-API-Token` or select a
 model in the console's **Model monitoring** tab to inspect counts, windows,

@@ -1,97 +1,294 @@
 import argparse
+import hashlib
 import json
+import random
 from pathlib import Path
 
 import tensorflow as tf
 
+from app.image_quality import measure_image_quality
 from app.model_config import model_registry
 
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".gif"}
 
 
-def _sample_images(reference_set: Path, limit: int) -> list[Path]:
-    images = [
+def _partition_images(
+    reference_set: Path,
+    reference_count: int = 200,
+    threshold_count: int = 200,
+) -> tuple[list[Path], list[Path], list[Path]]:
+    if not reference_set.is_dir():
+        raise FileNotFoundError(
+            f"Reference set directory not found: {reference_set}"
+        )
+    images = sorted(
         path
         for path in reference_set.rglob("*")
         if path.is_file() and path.suffix.casefold() in IMAGE_EXTENSIONS
-    ]
-    return sorted(images)[:limit]
+    )
+    random.Random(42).shuffle(images)
+    minimum = reference_count + threshold_count + 100
+    if len(images) < minimum:
+        raise ValueError(
+            f"Need at least {minimum} clean images; found {len(images)}"
+        )
+    return (
+        images[:reference_count],
+        images[reference_count:reference_count + threshold_count],
+        images[reference_count + threshold_count:],
+    )
+
+
+def _transform_image(
+    path: Path,
+    condition: str,
+    strength: str,
+) -> bytes:
+    image = tf.io.decode_image(
+        path.read_bytes(),
+        channels=3,
+        expand_animations=False,
+    )
+    image = tf.cast(image, tf.float32)
+    if condition == "darkened":
+        factors = {"mild": 0.80, "medium": 0.55, "strong": 0.25}
+        image = tf.clip_by_value(image * factors[strength], 0, 255)
+    elif condition == "blurred":
+        kernels = {"mild": 3, "medium": 7, "strong": 15}
+        kernel_size = kernels[strength]
+        kernel = tf.ones(
+            (kernel_size, kernel_size, 1, 1),
+            dtype=tf.float32,
+        ) / float(kernel_size * kernel_size)
+        grayscale = tf.image.rgb_to_grayscale(tf.expand_dims(image, 0))
+        grayscale = tf.nn.conv2d(
+            grayscale,
+            kernel,
+            strides=[1, 1, 1, 1],
+            padding="SAME",
+        )[0, ..., 0]
+        rgb = tf.stack((grayscale, grayscale, grayscale), axis=-1)
+        image = rgb
+    elif condition == "wrong_type":
+        return b"not-an-image-file"
+    elif condition == "clean":
+        return path.read_bytes()
+    else:
+        raise ValueError(f"Unknown condition '{condition}'")
+    return tf.image.encode_jpeg(tf.cast(image, tf.uint8)).numpy()
+
+
+def _window_quality(
+    paths: list[Path],
+    condition: str,
+    strength: str,
+    window_size: int,
+    trial_index: int,
+) -> dict[str, float | bool]:
+    rng = random.Random(
+        int(
+            hashlib.sha256(
+                f"{condition}:{strength}:{len(paths)}:{trial_index}".encode()
+            ).hexdigest()[:8],
+            16,
+        )
+    )
+    chosen = rng.choices(paths, k=window_size)
+    brightness = []
+    sharpness = []
+    wrong_type = 0
+    for path in chosen:
+        content = _transform_image(path, condition, strength)
+        quality = measure_image_quality(content)
+        if quality["brightness"] == 0.0 and quality["sharpness"] == 0.0:
+            wrong_type += 1
+            quality = {"brightness": 0.0, "sharpness": 0.0}
+        brightness.append(quality["brightness"])
+        sharpness.append(quality["sharpness"])
+    return {
+        "brightness": sum(brightness) / len(brightness),
+        "sharpness": sum(sharpness) / len(sharpness),
+        "wrong_type": wrong_type / len(chosen),
+    }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Evaluate blurred, darkened, and wrong-type image detection."
+        description="Evaluate Stage 2 detection with three corruption strengths."
     )
     parser.add_argument("--model-id", required=True)
-    parser.add_argument("--limit", type=int, default=20)
+    parser.add_argument("--window-size", type=int, default=20)
+    parser.add_argument("--trials", type=int, default=100)
     args = parser.parse_args()
 
+    if args.window_size < 2:
+        raise SystemExit("--window-size must be at least 2")
+    if args.trials < 100:
+        raise SystemExit("--trials must be at least 100")
+
     config = model_registry.get(args.model_id)
-    adapter = model_registry.get_adapter(args.model_id)
-    clean_images = _sample_images(config.reference_set, args.limit)
-    if not clean_images:
-        raise SystemExit(
-            f"No clean images found in reference set: {config.reference_set}"
+    reference, threshold, test = _partition_images(
+        config.reference_set,
+    )
+
+    reference_brightness = []
+    reference_sharpness = []
+    for path in reference:
+        quality = measure_image_quality(path.read_bytes())
+        reference_brightness.append(quality["brightness"])
+        reference_sharpness.append(quality["sharpness"])
+    brightness_mean = sum(reference_brightness) / len(reference_brightness)
+    sharpness_mean = sum(reference_sharpness) / len(reference_sharpness)
+    brightness_std = (
+        sum(
+            (value - brightness_mean) ** 2
+            for value in reference_brightness
+        ) / len(reference_brightness)
+    ) ** 0.5
+    sharpness_std = (
+        sum(
+            (value - sharpness_mean) ** 2
+            for value in reference_sharpness
+        ) / len(reference_sharpness)
+    ) ** 0.5
+    brightness_std = max(brightness_std, 1e-6)
+    sharpness_std = max(sharpness_std, 1e-6)
+
+    threshold_windows = []
+    for trial in range(args.trials):
+        window = _window_quality(
+            threshold,
+            "clean",
+            "medium",
+            args.window_size,
+            trial,
+        )
+        threshold_windows.append(window)
+
+    brightness_sorted = sorted(
+        float(window["brightness"]) for window in threshold_windows
+    )
+    sharpness_sorted = sorted(
+        float(window["sharpness"]) for window in threshold_windows
+    )
+    low_tail_index = max(
+        0,
+        int(len(threshold_windows) * 0.005) - 1,
+    )
+    threshold_brightness = brightness_sorted[low_tail_index]
+    threshold_sharpness = sharpness_sorted[low_tail_index]
+
+    selected_margin = 1.0
+    false_alarm = 1.0
+    for margin in (0.9, 0.8, 0.7, 0.6):
+        brightness_limit = threshold_brightness * margin
+        sharpness_limit = threshold_sharpness * margin
+
+        def margin_trigger(window: dict[str, float | bool]) -> bool:
+            return bool(
+                float(window["wrong_type"]) > 0
+                or float(window["brightness"]) <= brightness_limit
+                or float(window["sharpness"]) <= sharpness_limit
+            )
+
+        rate = sum(
+            margin_trigger(window)
+            for window in threshold_windows
+        ) / len(threshold_windows)
+        selected_margin = margin
+        false_alarm = rate
+        if rate <= 0.05:
+            break
+
+    brightness_limit = threshold_brightness * selected_margin
+    sharpness_limit = threshold_sharpness * selected_margin
+
+    def window_trigger(window: dict[str, float | bool]) -> bool:
+        return bool(
+            float(window["wrong_type"]) > 0
+            or float(window["brightness"]) <= brightness_limit
+            or float(window["sharpness"]) <= sharpness_limit
         )
 
-    def transformed_images(kind: str) -> list[bytes]:
-        output = []
-        for path in clean_images:
-            image = tf.io.decode_image(
-                path.read_bytes(),
-                channels=3,
-                expand_animations=False,
+    def evaluate_condition(
+        condition: str,
+        strength: str,
+    ) -> dict[str, float]:
+        detections_without_rule = 0
+        detections_with_rule = 0
+        streak = 0
+        for trial in range(args.trials):
+            window = _window_quality(
+                test,
+                condition,
+                strength,
+                args.window_size,
+                trial,
             )
-            if kind == "blurred":
-                image = tf.nn.avg_pool2d(
-                    tf.expand_dims(tf.cast(image, tf.float32), 0),
-                    ksize=7,
-                    strides=1,
-                    padding="SAME",
-                )[0]
-                content = tf.image.encode_jpeg(tf.cast(image, tf.uint8)).numpy()
-            elif kind == "darkened":
-                darkened = tf.clip_by_value(tf.cast(image, tf.float32) * 0.25, 0, 255)
-                content = tf.image.encode_jpeg(tf.cast(darkened, tf.uint8)).numpy()
-            else:
-                content = b"not-an-image-file"
-            output.append(content)
-        return output
-
-    detected_by_kind = {}
-    confidence_threshold = config.thresholds["confidence"]
-    for kind in ("blurred", "darkened", "wrong_type"):
-        detected = 0
-        for content in transformed_images(kind):
-            try:
-                preprocessed = adapter.preprocess(content)
-                probabilities = adapter.predict(preprocessed)
-            except ValueError:
-                detected += 1
-                continue
-            confidence = max(probabilities)
-            if confidence < confidence_threshold:
-                detected += 1
-        detected_by_kind[kind] = detected / len(clean_images)
-
-    clean_false_alarms = 0
-    for path in clean_images:
-        try:
-            preprocessed = adapter.preprocess(path.read_bytes())
-            probabilities = adapter.predict(preprocessed)
-        except ValueError:
-            clean_false_alarms += 1
-            continue
-        if max(probabilities) < confidence_threshold:
-            clean_false_alarms += 1
+            triggered = window_trigger(window)
+            if triggered:
+                detections_without_rule += 1
+            streak = streak + 1 if triggered else 0
+            if streak >= 2:
+                detections_with_rule += 1
+        return {
+            "without_consecutive_rule": (
+                detections_without_rule / args.trials
+            ),
+            "with_consecutive_rule": (
+                detections_with_rule / args.trials
+            ),
+        }
 
     report = {
         "model_id": args.model_id,
-        "clean_samples": len(clean_images),
-        "detection_rates": detected_by_kind,
-        "false_alarm_rate": clean_false_alarms / len(clean_images),
+        "window_size": args.window_size,
+        "trials_per_condition": args.trials,
+        "set_counts": {
+            "reference": len(reference),
+            "threshold_tuning": len(threshold),
+            "final_test": len(test),
+        },
+        "brightness_threshold": threshold_brightness,
+        "sharpness_threshold": threshold_sharpness,
+        "threshold_margin": selected_margin,
+        "threshold_set_false_alarm_rate": false_alarm,
+        "conditions": {},
+        "corruption": {
+            "blurred": {"mild": "3x3", "medium": "7x7", "strong": "15x15"},
+            "darkened": {"mild": "80%", "medium": "55%", "strong": "25%"},
+            "wrong_type": {"mild": "N/A", "medium": "N/A", "strong": "invalid bytes"},
+        },
+        "corruption_applied_before_preprocessing": True,
+        "temperature_calibration": "off",
     }
+    for condition in ("blurred", "darkened", "wrong_type"):
+        strengths = (
+            ("mild", "medium", "strong")
+            if condition != "wrong_type"
+            else ("strong",)
+        )
+        report["conditions"][condition] = {}
+        for strength in strengths:
+            report["conditions"][condition][strength] = evaluate_condition(
+                condition,
+                strength,
+            )
+
+    clean_test = sum(
+        window_trigger(
+            _window_quality(
+                test,
+                "clean",
+                "medium",
+                args.window_size,
+                trial,
+            ),
+        )
+        for trial in range(args.trials)
+    ) / args.trials
+    report["final_test_clean_false_alarm_rate"] = clean_test
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0
 

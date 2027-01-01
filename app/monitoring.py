@@ -122,6 +122,37 @@ class PredictionMonitor:
                     )
                     """
                 )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS quality_events (
+                        event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        model_id TEXT NOT NULL,
+                        model_version TEXT NOT NULL,
+                        brightness REAL NOT NULL,
+                        sharpness REAL NOT NULL,
+                        recorded_at TEXT NOT NULL
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_quality_events_identity
+                    ON quality_events (model_id, model_version, event_id)
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS quality_drift_state (
+                        model_id TEXT NOT NULL,
+                        model_version TEXT NOT NULL,
+                        brightness_mean REAL,
+                        brightness_std REAL,
+                        sharpness_mean REAL,
+                        sharpness_std REAL,
+                        PRIMARY KEY (model_id, model_version)
+                    )
+                    """
+                )
 
                 connection.execute(
                     """
@@ -195,6 +226,7 @@ class PredictionMonitor:
         confidence_drop_threshold: float | None = None,
         probabilities: dict[str, float] | None = None,
         embedding: list[float] | None = None,
+        image_quality: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         effective_window_size = self.window_size if window_size is None else window_size
         self._validate_parameters(
@@ -244,6 +276,28 @@ class PredictionMonitor:
                         model_id,
                         model_version,
                         json.dumps([float(value) for value in embedding]),
+                        _utc_now().isoformat(),
+                    ),
+                )
+            if image_quality is not None:
+                brightness = float(image_quality["brightness"])
+                sharpness = float(image_quality["sharpness"])
+                if not all(
+                    value == value and abs(value) != float("inf")
+                    for value in (brightness, sharpness)
+                ):
+                    raise ValueError("Image-quality values must be finite")
+                connection.execute(
+                    """
+                    INSERT INTO quality_events (
+                        model_id, model_version, brightness, sharpness, recorded_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        model_id,
+                        model_version,
+                        brightness,
+                        sharpness,
                         _utc_now().isoformat(),
                     ),
                 )
@@ -508,6 +562,99 @@ class PredictionMonitor:
             if isinstance(embedding, list):
                 embeddings.append(embedding)
         return list(reversed(embeddings))
+
+    def set_reference_quality(
+        self,
+        model_id: str,
+        model_version: str,
+        quality_samples: list[dict[str, float]],
+    ) -> dict[str, Any]:
+        if len(quality_samples) < 200:
+            raise ValueError("Reference quality set needs at least 200 samples")
+        brightness = [
+            float(sample["brightness"]) for sample in quality_samples
+        ]
+        sharpness = [
+            float(sample["sharpness"]) for sample in quality_samples
+        ]
+        brightness_mean = sum(brightness) / len(brightness)
+        sharpness_mean = sum(sharpness) / len(sharpness)
+        brightness_std = (
+            sum((value - brightness_mean) ** 2 for value in brightness)
+            / len(brightness)
+        ) ** 0.5
+        sharpness_std = (
+            sum((value - sharpness_mean) ** 2 for value in sharpness)
+            / len(sharpness)
+        ) ** 0.5
+        with self._lock, closing(self._connect()) as connection:
+            connection.execute(
+                """
+                INSERT INTO quality_drift_state (
+                    model_id, model_version,
+                    brightness_mean, brightness_std,
+                    sharpness_mean, sharpness_std
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(model_id, model_version)
+                DO UPDATE SET
+                    brightness_mean = excluded.brightness_mean,
+                    brightness_std = excluded.brightness_std,
+                    sharpness_mean = excluded.sharpness_mean,
+                    sharpness_std = excluded.sharpness_std
+                """,
+                (
+                    model_id,
+                    model_version,
+                    brightness_mean,
+                    max(brightness_std, 1e-6),
+                    sharpness_mean,
+                    max(sharpness_std, 1e-6),
+                ),
+            )
+            connection.commit()
+        return {
+            "model_id": model_id,
+            "model_version": model_version,
+            "brightness_mean": brightness_mean,
+            "brightness_std": max(brightness_std, 1e-6),
+            "sharpness_mean": sharpness_mean,
+            "sharpness_std": max(sharpness_std, 1e-6),
+        }
+
+    def score_quality_drift(
+        self,
+        model_id: str,
+        model_version: str,
+        quality_window: dict[str, float],
+    ) -> dict[str, Any]:
+        with self._lock, closing(self._connect()) as connection:
+            row = connection.execute(
+                """
+                SELECT brightness_mean, brightness_std,
+                       sharpness_mean, sharpness_std
+                FROM quality_drift_state
+                WHERE model_id = ? AND model_version = ?
+                """,
+                (model_id, model_version),
+            ).fetchone()
+        if row is None:
+            return {
+                "drift_detected": False,
+                "status": "reference_not_approved",
+            }
+        brightness_z = abs(
+            (float(quality_window["brightness"]) - float(row["brightness_mean"]))
+            / float(row["brightness_std"])
+        )
+        sharpness_z = (
+            (float(row["sharpness_mean"]) - float(quality_window["sharpness"]))
+            / float(row["sharpness_std"])
+        )
+        return {
+            "brightness_z": brightness_z,
+            "sharpness_z": sharpness_z,
+            "drift_detected": brightness_z >= 3.0 or sharpness_z >= 3.0,
+        }
 
     @staticmethod
     def _reference_vs_recent_auc(
