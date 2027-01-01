@@ -51,7 +51,7 @@ class TrainingTests(unittest.TestCase):
         with isolated_directory() as root, patch(
             "app.training.model_registry"
         ) as registry:
-            registry.get.return_value = model_registry.get("flowers")
+            registry.get.return_value = model_registry.get("fracture")
             with self.assertRaisesRegex(ValueError, "does not allow candidate retraining"):
                 train_candidate(
                     model_name=BASE_MODEL_PATH.name,

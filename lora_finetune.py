@@ -5,15 +5,15 @@ from app.training import train_candidate
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Fine-tune a Keras image classifier with LoRA.")
+    parser = argparse.ArgumentParser(
+        description="Deprecated Fracture demo retraining command."
+    )
     parser.add_argument("--model", default=BASE_MODEL_PATH.name)
     parser.add_argument("--incident", required=True)
     args = parser.parse_args()
-    train_candidate(
-        model_name=args.model,
-        incident_id=args.incident,
-        dataset_directory=TRAINING_DATA_DIRECTORY,
-        base_model_path=BASE_MODEL_PATH,
+    raise SystemExit(
+        "Fracture retraining is disabled; use "
+        "python -m scripts.train_flowers_feedback --incident <incident_id>"
     )
 
 

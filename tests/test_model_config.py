@@ -10,7 +10,8 @@ class ModelConfigTests(unittest.TestCase):
 
         self.assertEqual(fracture.class_names, ("Fractured", "Non-Fractured"))
         self.assertEqual(fracture.adapter, "fracture_mobilenet")
-        self.assertIn("retrain_candidate", fracture.allowed_actions)
+        self.assertEqual(fracture.allowed_actions, frozenset())
+        self.assertEqual(fracture.retraining_method, "manual")
         self.assertFalse(fracture.keep_flagged_images)
 
         self.assertEqual(
@@ -23,7 +24,7 @@ class ModelConfigTests(unittest.TestCase):
             flowers.candidate_model_path.name,
             "flower_efficientnetb0_clean_split.keras",
         )
-        self.assertEqual(flowers.allowed_actions, frozenset())
+        self.assertIn("retrain_candidate", flowers.allowed_actions)
         self.assertEqual(flowers.retraining_method, "keras_dense_head")
         self.assertTrue(flowers.keep_flagged_images)
 

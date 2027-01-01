@@ -9,9 +9,8 @@ thresholds:
   class_distribution_distance: 0.3
   confidence_drop: 0.15
 reference_set: models/test
-allowed_actions:
-  - retrain_candidate
-retraining_method: keras_dense_lora
+allowed_actions: []
+retraining_method: manual
 keep_flagged_images: false
 temperature: 1.0
 adapter: fracture_mobilenet

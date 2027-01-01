@@ -23,23 +23,33 @@ def execute_allowlisted_action(
     if action_name not in model_config.allowed_actions:
         return ExecutionResult(status="manual_action_required")
 
-    if (
-        action_name != "retrain_candidate"
-        or model_config.retraining_method != "keras_dense_lora"
-    ):
+    if action_name != "retrain_candidate":
         raise ValueError(
             f"Unsupported configured action '{action_name}' for model "
             f"'{model_config.id}'"
         )
-
-    safe_command = [
-        sys.executable,
-        str(lora_script),
-        "--model",
-        model_config.model_path.name,
-        "--incident",
-        incident_id,
-    ]
+    if model_config.retraining_method == "keras_dense_lora":
+        safe_command = [
+            sys.executable,
+            str(lora_script),
+            "--model",
+            model_config.model_path.name,
+            "--incident",
+            incident_id,
+        ]
+    elif model_config.retraining_method == "keras_dense_head":
+        safe_command = [
+            sys.executable,
+            "-m",
+            "scripts.train_flowers_feedback",
+            "--incident",
+            incident_id,
+        ]
+    else:
+        raise ValueError(
+            f"Unsupported retraining method '{model_config.retraining_method}' "
+            f"for model '{model_config.id}'"
+        )
     process = subprocess.run(safe_command, capture_output=True, text=True)
     if process.returncode != 0:
         return ExecutionResult(

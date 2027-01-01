@@ -172,10 +172,13 @@ class ModelRegistry:
             raise ValueError(f"Unknown allowlisted action in {path}")
         if (
             "retrain_candidate" in allowed_actions
-            and raw["retraining_method"] != "keras_dense_lora"
+            and raw["retraining_method"] not in {
+                "keras_dense_lora",
+                "keras_dense_head",
+            }
         ):
             raise ValueError(
-                f"retrain_candidate requires keras_dense_lora in {path}"
+                f"retrain_candidate requires a supported retraining method in {path}"
             )
 
         keep_flagged_images = raw.get("keep_flagged_images", False)
