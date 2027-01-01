@@ -26,6 +26,7 @@ data/flower_photos/*
 feedback.db
 data/flagged_images/
 .test-runtime/
+demo_runtime/
 *.jpg
 *.jpeg
 *.png
