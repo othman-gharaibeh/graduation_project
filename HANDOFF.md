@@ -11,9 +11,13 @@ own servers. Stack: FastAPI, LangGraph, LangChain/Ollama, TensorFlow/Keras,
 MLflow, SQLite, Streamlit. Use Python 3.11.9 (a run with 3.14 failed).
 
 ## Where the last agent stopped
-Branch `stage-5` in `C:\Users\othma\Desktop\copy`. All Stage 5 items are
-implemented, tested (`Ran 71 tests in 21.955s`, `OK`), and committed on
-`stage-5`. Stopped for final Stage 5 review.
+Branch `stage-5` in `C:\Users\othma\Desktop\copy`. All Stage 5 security and
+rules-first fixes are committed (`bc2ea86`). All 75 tests pass locally
+(`Ran 75 tests in 29.702s`, `OK`). In a fresh clone (as CI runs), the forbidden-file
+check passes, 70 tests pass, and **5 tests fail/error because
+`models/fracture_model.keras.zip` is no longer tracked** (awaiting user decision
+before changing them). Docker Compose could not be built/started because Docker,
+Podman, and WSL are not installed on this host. Stopped for Stage 5 review.
 
 ## Before changing anything
 1. Read `docs/stage2_detection_evaluation.md` and `docs/stage3_start.md`.
@@ -94,11 +98,32 @@ implemented, tested (`Ran 71 tests in 21.955s`, `OK`), and committed on
   - `Dockerfile`, `.dockerignore`, `docker-compose.yml`, and
     `.github/workflows/ci.yml` excluding `.env`, databases, models, and images.
   - Offline tests in `tests/test_stage5.py`.
-- Last test run (`.venv\Scripts\python.exe`, Python 3.11.9): 71 passed (`OK`).
+  - Stage 5 review fixes (`bc2ea86`):
+    - `app/workflow.py` now uses rules-decide, LLM-explains (no raw alert text
+      sent to LLM; falls back cleanly when Ollama is down). End-to-end tests in
+      `tests/test_e2e_lifecycle.py` and `tests/test_workflow_logging.py`.
+    - Untracked 4 legacy model binaries (`git rm --cached`, kept locally);
+      documented how to obtain models in `README.md`.
+    - `POST /webhook/alertmanager` now returns `503` when `MLOPS_WEBHOOK_TOKEN`
+      is unset and accepts `Authorization: Bearer` (Alertmanager format) or
+      `X-Webhook-Token`.
+    - Shared `X-API-Token` downgraded to read-only `viewer` (`403` on approve,
+      reject, and label); added `scripts/create_user.py` and documented first
+      operator bootstrap in `README.md`.
+- Local test run (`.venv\Scripts\python.exe`, Python 3.11.9): 75 passed (`OK`).
+- Fresh-clone test run (no untracked models): forbidden-file check passes;
+  70 passed, 3 failed (`tests/test_api.py` 503 check before mocked predictor),
+  2 errored (`tests/test_training.py` loading real `fracture_model.keras.zip`).
+  Also noted: 2,317 legacy images under `models/test/` are still tracked in Git.
+- Docker Compose build/start blocked: Docker, Podman, and WSL are not installed.
 - The live Streamlit and Ollama workflow has not been verified.
 
 ## Next: Stage 5 review
-1. Wait for user review/approval of Stage 5.
+1. Decide how to handle the 5 tests that need `models/fracture_model.keras.zip`
+   in CI (mock path check in `test_api.py` and skip/guard real-model tests in
+   `test_training.py`) and whether to untrack the 2,317 `models/test/` images.
+2. Run Docker Compose build/start on a host with Docker installed.
+3. Wait for final approval of Stage 5.
 
 ## Later, one stage at a time
 **Stage 4:** give the diagnosis agent read-only tools (prediction stats, model
