@@ -30,11 +30,14 @@ logging.basicConfig(
 from app.config import (
     APPROVAL_API_TOKEN,
     AUTH_DATABASE,
+    BASE_DIR,
     CONFIDENCE_THRESHOLD,
     DEFAULT_MODEL_ID,
+    DEMO_MODE,
     FEEDBACK_DATABASE,
     FLAGGED_IMAGE_DIRECTORY,
     INCIDENT_DATABASE,
+    MLFLOW_EXPERIMENT_NAME,
     MLFLOW_TRACKING_URI,
     MODEL_VERSION,
     MONITORING_ALERT_COOLDOWN_SECONDS,
@@ -636,6 +639,7 @@ async def label_feedback_case(
 @app.get("/models")
 async def get_models():
     return {
+        "demo_mode": DEMO_MODE,
         "models": [
             {
                 "model_id": config.id,
@@ -650,9 +654,216 @@ async def get_models():
                     config.candidate_model_path is not None
                     and config.candidate_model_path.is_file()
                 ),
+                "allowed_actions": sorted(config.allowed_actions),
+                "retraining_method": config.retraining_method,
+                "keep_flagged_images": config.keep_flagged_images,
             }
             for config in model_registry.all()
         ]
+    }
+
+
+FIXED_RESULTS_FILES = {
+    "drift_markdown": BASE_DIR / "docs" / "stage2_detection_evaluation.md",
+    "rules_vs_llm_markdown": BASE_DIR / "docs" / "evaluation.md",
+    "lora_vs_head_markdown": BASE_DIR / "docs" / "stage3_lora_vs_head_comparison.md",
+    "lora_vs_head_json": BASE_DIR / "docs" / "stage3_lora_vs_head_results.json",
+    "champion_frozen_test_markdown": BASE_DIR / "docs" / "stage3_champion_frozen_test.md",
+    "holdout_json": BASE_DIR / "docs" / "stage4_holdout_results.json",
+    "dev_v4_json": BASE_DIR / "docs" / "stage4_dev_v4_results.json",
+}
+
+
+def _read_fixed_text(path: Any) -> Optional[str]:
+    if path.is_file():
+        return path.read_text(encoding="utf-8")
+    return None
+
+
+def _read_fixed_json(path: Any) -> Optional[dict[str, Any]]:
+    if path.is_file():
+        return json.loads(path.read_text(encoding="utf-8"))
+    return None
+
+
+@app.get("/results/summary")
+async def get_results_summary(
+    x_api_token: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    """Read-only endpoint exposing fixed committed docs/ evaluation files."""
+    require_auth(x_api_token, authorization, required_role="viewer")
+    return {
+        "drift_markdown": _read_fixed_text(FIXED_RESULTS_FILES["drift_markdown"]),
+        "rules_vs_llm_markdown": _read_fixed_text(FIXED_RESULTS_FILES["rules_vs_llm_markdown"]),
+        "lora_vs_head_markdown": _read_fixed_text(FIXED_RESULTS_FILES["lora_vs_head_markdown"]),
+        "lora_vs_head_json": _read_fixed_json(FIXED_RESULTS_FILES["lora_vs_head_json"]),
+        "champion_frozen_test_markdown": _read_fixed_text(
+            FIXED_RESULTS_FILES["champion_frozen_test_markdown"]
+        ),
+        "holdout_json": _read_fixed_json(FIXED_RESULTS_FILES["holdout_json"]),
+        "dev_v4_json": _read_fixed_json(FIXED_RESULTS_FILES["dev_v4_json"]),
+    }
+
+
+@app.get("/models/{model_id}/promotion-status")
+async def get_model_promotion_status(
+    model_id: str,
+    x_api_token: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    """Read-only endpoint reporting MLflow aliases and promotion-gate status."""
+    require_auth(x_api_token, authorization, required_role="viewer")
+    try:
+        model_config = model_registry.get(model_id)
+    except UnknownModelError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    if model_id != "flowers":
+        return {
+            "model_id": model_id,
+            "promotion_enabled": False,
+            "registered_model": None,
+            "status": "manual",
+            "current_version": None,
+            "candidate_version": None,
+            "current_accuracy": None,
+            "candidate_accuracy": None,
+            "current_recall": {},
+            "candidate_recall": {},
+            "worse_classes": [],
+            "promotion_allowed": False,
+            "reasons": [
+                f"Promotion is disabled for '{model_id}' (pipeline demo / manual only)."
+            ],
+        }
+
+    from mlflow.tracking import MlflowClient
+
+    registered_model = "flowers_classifier"
+    current_version: Optional[str] = None
+    candidate_version: Optional[str] = None
+    current_accuracy: Optional[float] = None
+    candidate_accuracy: Optional[float] = None
+    current_recall: dict[str, float] = {}
+    candidate_recall: dict[str, float] = {}
+
+    try:
+        client = MlflowClient(tracking_uri=MLFLOW_TRACKING_URI)
+        try:
+            current_mv = client.get_model_version_by_alias(registered_model, "current")
+            current_version = str(current_mv.version)
+        except Exception:
+            current_version = None
+        try:
+            candidate_mv = client.get_model_version_by_alias(registered_model, "candidate")
+            candidate_version = str(candidate_mv.version)
+        except Exception:
+            candidate_version = None
+
+        runs = list_mlflow_runs(limit=100)
+        promo_run = next(
+            (
+                r
+                for r in runs
+                if r.get("run_name") == "flowers_manual_promotion"
+                or (
+                    "current_accuracy" in (r.get("metrics") or {})
+                    and "candidate_accuracy" in (r.get("metrics") or {})
+                )
+            ),
+            None,
+        )
+        if promo_run is not None:
+            metrics = promo_run.get("metrics") or {}
+            current_accuracy = metrics.get("current_accuracy")
+            candidate_accuracy = metrics.get("candidate_accuracy")
+            for class_name in model_config.class_names:
+                c_val = metrics.get(f"current_recall_{class_name}")
+                cand_val = metrics.get(f"candidate_recall_{class_name}")
+                if c_val is not None:
+                    current_recall[class_name] = float(c_val)
+                if cand_val is not None:
+                    candidate_recall[class_name] = float(cand_val)
+    except Exception:
+        logger.exception("Could not read promotion status from MLflow")
+        return {
+            "model_id": model_id,
+            "promotion_enabled": True,
+            "registered_model": registered_model,
+            "status": "unavailable",
+            "current_version": None,
+            "candidate_version": None,
+            "current_accuracy": None,
+            "candidate_accuracy": None,
+            "current_recall": {},
+            "candidate_recall": {},
+            "worse_classes": [],
+            "promotion_allowed": False,
+            "reasons": ["MLflow registry is currently unavailable."],
+        }
+
+    reasons: list[str] = []
+    worse_classes: list[str] = []
+    if current_accuracy is None or candidate_accuracy is None:
+        return {
+            "model_id": model_id,
+            "promotion_enabled": True,
+            "registered_model": registered_model,
+            "status": "no_data",
+            "current_version": current_version,
+            "candidate_version": candidate_version,
+            "current_accuracy": current_accuracy,
+            "candidate_accuracy": candidate_accuracy,
+            "current_recall": current_recall,
+            "candidate_recall": candidate_recall,
+            "worse_classes": [],
+            "promotion_allowed": False,
+            "reasons": [
+                "No promotion evaluation run recorded in MLflow yet. "
+                "Run `python -m scripts.promote_flowers --candidate <path>` to evaluate."
+            ],
+        }
+
+    beats_current = candidate_accuracy > current_accuracy
+    if not beats_current:
+        reasons.append(
+            f"Candidate accuracy ({candidate_accuracy * 100:.2f}%) did not beat "
+            f"champion ({current_accuracy * 100:.2f}%)."
+        )
+    else:
+        reasons.append(
+            f"Candidate accuracy ({candidate_accuracy * 100:.2f}%) beat "
+            f"champion ({current_accuracy * 100:.2f}%)."
+        )
+
+    for class_name in model_config.class_names:
+        curr_r = current_recall.get(class_name)
+        cand_r = candidate_recall.get(class_name)
+        if curr_r is not None and cand_r is not None and cand_r < curr_r:
+            worse_classes.append(class_name)
+    if worse_classes:
+        reasons.append(
+            "Per-class recall regressed on: " + ", ".join(worse_classes) + "."
+        )
+    else:
+        reasons.append("No class lost recall compared to the champion.")
+
+    promotion_allowed = beats_current and not worse_classes
+    return {
+        "model_id": model_id,
+        "promotion_enabled": True,
+        "registered_model": registered_model,
+        "status": "gate_passed" if promotion_allowed else "gate_failed",
+        "current_version": current_version,
+        "candidate_version": candidate_version,
+        "current_accuracy": float(current_accuracy),
+        "candidate_accuracy": float(candidate_accuracy),
+        "current_recall": current_recall,
+        "candidate_recall": candidate_recall,
+        "worse_classes": worse_classes,
+        "promotion_allowed": promotion_allowed,
+        "reasons": reasons,
     }
 
 
