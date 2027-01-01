@@ -50,7 +50,11 @@ def send_alert(alert: dict) -> str:
 def main() -> int:
     drift_id = send_alert({
         "status": "firing",
-        "labels": {"alertname": "e2e_data_drift", "severity": "warning"},
+        "labels": {
+            "alertname": "e2e_data_drift",
+            "severity": "warning",
+            "model_id": "flowers",
+        },
         "annotations": {
             "summary": "Synthetic data drift for E2E",
             "description": "Deterministic demo; remediation must be rejected.",
@@ -66,7 +70,11 @@ def main() -> int:
 
     modality_id = send_alert({
         "status": "firing",
-        "labels": {"alertname": "e2e_modality_mismatch", "severity": "warning"},
+        "labels": {
+            "alertname": "e2e_modality_mismatch",
+            "severity": "warning",
+            "model_id": "flowers",
+        },
         "annotations": {
             "summary": "Text routed to an image model",
             "description": "Input text modality does not match the served image classifier.",

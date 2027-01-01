@@ -81,7 +81,10 @@ class IncidentLifecycleE2ETests(unittest.TestCase):
                 json={
                     "alerts": [{
                         "status": "firing",
-                        "labels": {"alertname": "synthetic_data_drift"},
+                        "labels": {
+                            "alertname": "synthetic_data_drift",
+                            "model_id": "flowers",
+                        },
                     }]
                 },
             )
@@ -93,7 +96,7 @@ class IncidentLifecycleE2ETests(unittest.TestCase):
             )
             self.assertEqual(
                 api.incident_store.get(drift_id)["alert_payload"]["labels"]["model_id"],
-                "fracture",
+                "flowers",
             )
             execute_action.assert_not_called()
             rejected = self.client.post(
@@ -108,7 +111,10 @@ class IncidentLifecycleE2ETests(unittest.TestCase):
                 json={
                     "alerts": [{
                         "status": "firing",
-                        "labels": {"alertname": "synthetic_modality_mismatch"},
+                        "labels": {
+                            "alertname": "synthetic_modality_mismatch",
+                            "model_id": "flowers",
+                        },
                         "annotations": {
                             "description": "Text input sent to image model"
                         },
@@ -136,7 +142,10 @@ class IncidentLifecycleE2ETests(unittest.TestCase):
                 json={
                     "alerts": [{
                         "status": "firing",
-                        "labels": {"alertname": "approved_data_drift"},
+                        "labels": {
+                            "alertname": "approved_data_drift",
+                            "model_id": "flowers",
+                        },
                     }]
                 },
             )
@@ -153,7 +162,7 @@ class IncidentLifecycleE2ETests(unittest.TestCase):
             self.assertEqual(approved_drift.status_code, 200)
             execute_action.assert_called_once()
             self.assertEqual(execute_action.call_args.args[0], "retrain_candidate")
-            self.assertEqual(execute_action.call_args.args[2].id, "fracture")
+            self.assertEqual(execute_action.call_args.args[2].id, "flowers")
             self.assertEqual(
                 api.incident_store.get(approved_drift_id)["status"],
                 "resolved",
@@ -169,7 +178,7 @@ class IncidentLifecycleE2ETests(unittest.TestCase):
         self.assertEqual(event_by_incident[drift_id], "incident_rejected")
         self.assertEqual(event_by_incident[modality_id], "incident_approved")
         self.assertEqual(event_by_incident[approved_drift_id], "incident_approved")
-        self.assertTrue(all(run["tags"].get("model_id") == "fracture" for run in runs))
+        self.assertTrue(all(run["tags"].get("model_id") == "flowers" for run in runs))
 
 
 if __name__ == "__main__":
