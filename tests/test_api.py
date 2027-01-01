@@ -60,6 +60,23 @@ class IncidentApiTests(unittest.TestCase):
             "Authorization": f"Bearer {login.json()['access_token']}"
         }
         self.webhook_headers = {"Authorization": "Bearer test-webhook-token"}
+        self.temp_fracture_model = self.temp_directory / "fracture_model.keras.zip"
+        self.temp_fracture_model.write_bytes(b"placeholder-fracture-model")
+
+    def _fracture_registry(self):
+        config = SimpleNamespace(
+            id="fracture",
+            model_path=self.temp_fracture_model,
+            class_names=("Fractured", "Non-Fractured"),
+            thresholds={
+                "confidence": 0.7,
+                "class_distribution_distance": 0.5,
+                "confidence_drop": 0.2,
+            },
+            temperature=1.0,
+            keep_flagged_images=False,
+        )
+        return SimpleNamespace(get=lambda model_id: config)
 
     def tearDown(self):
         self.client.__exit__(None, None, None)
@@ -152,10 +169,14 @@ class IncidentApiTests(unittest.TestCase):
         self.assertEqual(response.json()["runs"][0]["run_id"], "run-1")
 
     def test_low_confidence_image_inference_emits_firing_incident(self):
-        with patch(
-            "app.api.predict_image_for_model",
-            return_value={"Fractured": 0.49, "Non-Fractured": 0.51},
-        ), patch("app.api.trigger_langgraph"):
+        with (
+            patch.object(api, "model_registry", self._fracture_registry()),
+            patch(
+                "app.api.predict_image_for_model",
+                return_value={"Fractured": 0.49, "Non-Fractured": 0.51},
+            ),
+            patch("app.api.trigger_langgraph"),
+        ):
             response = self.client.post(
                 "/predict/image",
                 files={"image": ("image.png", b"image-bytes", "image/png")},
@@ -177,9 +198,12 @@ class IncidentApiTests(unittest.TestCase):
         )
 
     def test_confident_image_inference_does_not_emit_incident(self):
-        with patch(
-            "app.api.predict_image_for_model",
-            return_value={"Fractured": 0.1, "Non-Fractured": 0.9},
+        with (
+            patch.object(api, "model_registry", self._fracture_registry()),
+            patch(
+                "app.api.predict_image_for_model",
+                return_value={"Fractured": 0.1, "Non-Fractured": 0.9},
+            ),
         ):
             response = self.client.post(
                 "/predict/image",
@@ -192,6 +216,7 @@ class IncidentApiTests(unittest.TestCase):
 
     def test_prediction_window_shift_emits_drift_incident(self):
         with (
+            patch.object(api, "model_registry", self._fracture_registry()),
             patch(
                 "app.api.predict_image_for_model",
                 side_effect=[

@@ -19,7 +19,7 @@ jobs:
 
       - name: Check forbidden files are not tracked in Git
         run: |
-          tracked=$(git ls-files '*.db' '*.sqlite*' '.env' 'models/*.keras*' 'models/*.h5' 'data/flagged_images/*')
+          tracked=$(git ls-files '*.db' '*.sqlite*' '.env' 'models/*.keras*' 'models/*.h5' 'models/test/*' 'data/flagged_images/*')
           if [ -n "$tracked" ]; then
             echo "Forbidden files tracked in Git:"
             echo "$tracked"
@@ -33,3 +33,37 @@ jobs:
 
       - name: Run offline unit tests
         run: python -m unittest discover -s tests -v
+
+  docker-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t mlops-api:ci .
+
+      - name: Start container with dummy tokens and check /health/live
+        run: |
+          docker run -d --name mlops-api-smoke \
+            -p 127.0.0.1:8000:8000 \
+            -e MLOPS_API_TOKEN=ci-dummy-api-token \
+            -e MLOPS_WEBHOOK_TOKEN=ci-dummy-webhook-token \
+            -e MLOPS_INCIDENT_DATABASE=/app/runtime/incidents.db \
+            -e MLOPS_CHECKPOINT_DATABASE=/app/runtime/checkpoints.db \
+            -e MLOPS_FEEDBACK_DATABASE=/app/runtime/feedback.db \
+            -e MLOPS_AUTH_DATABASE=/app/runtime/auth.db \
+            -e MLFLOW_TRACKING_URI=sqlite:////app/runtime/mlflow.db \
+            -e MLOPS_FLAGGED_IMAGE_DIRECTORY=/app/runtime/flagged_images \
+            mlops-api:ci
+          trap 'docker rm -f mlops-api-smoke' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/health/live; then
+              echo ""
+              echo "Container /health/live OK"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Container failed health check:"
+          docker logs mlops-api-smoke
+          exit 1

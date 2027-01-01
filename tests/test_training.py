@@ -12,6 +12,14 @@ from app.training import (
 from tests.test_support import isolated_directory
 
 
+FRACTURE_SAMPLE_IMAGE = (
+    BASE_MODEL_PATH.parent
+    / "test"
+    / "Fractured"
+    / "Fractured_002.jpg"
+)
+
+
 class TrainingTests(unittest.TestCase):
     def test_requires_exactly_two_class_directories(self):
         with isolated_directory() as root:
@@ -60,6 +68,10 @@ class TrainingTests(unittest.TestCase):
                     base_model_path=BASE_MODEL_PATH,
                 )
 
+    @unittest.skipUnless(
+        BASE_MODEL_PATH.is_file(),
+        "Requires local models/fracture_model.keras.zip (excluded from Git).",
+    )
     def test_loads_project_model_with_trainable_lora_adapters(self):
         model, layers = load_lora_model(BASE_MODEL_PATH, rank=8)
         self.assertEqual(model.input_shape, (None, 224, 224, 3))
@@ -67,16 +79,14 @@ class TrainingTests(unittest.TestCase):
         self.assertIn("dense", layers)
         self.assertTrue(model.trainable_variables)
 
+    @unittest.skipUnless(
+        BASE_MODEL_PATH.is_file() and FRACTURE_SAMPLE_IMAGE.is_file(),
+        "Requires local fracture model and sample image (excluded from Git).",
+    )
     def test_fracture_adapter_predicts_and_embeds_without_storing_images(self):
         adapter = model_registry.get_adapter("fracture")
-        image_path = (
-            BASE_MODEL_PATH.parent
-            / "test"
-            / "Fractured"
-            / "Fractured_002.jpg"
-        )
 
-        preprocessed = adapter.preprocess(image_path.read_bytes())
+        preprocessed = adapter.preprocess(FRACTURE_SAMPLE_IMAGE.read_bytes())
         probabilities = adapter.predict(preprocessed)
         embedding = adapter.embed(preprocessed)
 

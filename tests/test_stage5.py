@@ -9,8 +9,10 @@ import app.api as api
 import app.mlflow_events as mlflow_events
 from app.auth import AuthStore, hash_password, verify_password
 from app.diagnosis_agent import DiagnosisExplanation
+from app.feedback import FeedbackStore
 from app.incidents import IncidentStore
 from app.workflow import create_mlops_graph
+from scripts import e2e_demo
 from tests.test_support import isolated_directory
 
 
@@ -64,10 +66,15 @@ class Stage5ApiSecurityTests(unittest.TestCase):
         self.original_store = api.incident_store
         self.original_graph = api.mlops_graph
         self.original_auth = api.auth_store
+        self.original_feedback = api.feedback_store
 
         api.incident_store = IncidentStore(self.root / "incidents.db")
         api.mlops_graph = create_mlops_graph(self.root / "checkpoints.db")
         api.auth_store = AuthStore(self.root / "auth.db")
+        api.feedback_store = FeedbackStore(
+            self.root / "feedback.db",
+            self.root / "flagged_images",
+        )
         api.auth_store.create_user("op_user", "operator-pass-123", "operator")
         api.auth_store.create_user("view_user", "viewer-pass-123", "viewer")
 
@@ -88,6 +95,7 @@ class Stage5ApiSecurityTests(unittest.TestCase):
         api.incident_store = self.original_store
         api.mlops_graph = self.original_graph
         api.auth_store = self.original_auth
+        api.feedback_store = self.original_feedback
         from mlflow.tracking import MlflowClient
 
         tracking_client = MlflowClient(tracking_uri=self.tracking_uri)
@@ -261,14 +269,111 @@ class Stage5ApiSecurityTests(unittest.TestCase):
             )
         )
 
+    def test_operator_session_can_approve_and_label_with_audit_entries(self):
+        operator_headers = self._login("op_user", "operator-pass-123")
+        api.incident_store.create(
+            "inc-op-approve",
+            {"labels": {"alertname": "drift", "model_id": "flowers"}},
+            {"incident_type": "data_drift", "remediation_plan": "manual"},
+            model_id="flowers",
+        )
+        api.incident_store.update("inc-op-approve", "awaiting_approval")
+        case = api.feedback_store.create_case(
+            incident_id="inc-op-approve",
+            model_id="flowers",
+            model_version="v1",
+            embedding=[0.1, 0.2],
+            labelable=True,
+            image_bytes=b"flower-bytes",
+        )
+
+        with patch("app.api.resume_langgraph"):
+            approved = self.client.post(
+                "/webhook/approve/inc-op-approve",
+                headers=operator_headers,
+            )
+        self.assertEqual(approved.status_code, 200)
+
+        labelled = self.client.post(
+            f"/feedback/cases/{case['case_id']}/label",
+            headers=operator_headers,
+            json={"label": "roses"},
+        )
+        self.assertEqual(labelled.status_code, 200)
+        self.assertEqual(labelled.json()["label"], "roses")
+        self.assertTrue(labelled.json()["image_deleted"])
+
+        events = self.client.get("/audit/logs", headers=operator_headers).json()["events"]
+        self.assertTrue(
+            any(
+                e["incident_id"] == "inc-op-approve"
+                and e["actor"] == "op_user"
+                and e["action"] == "approve"
+                and e["outcome"] == "approved"
+                for e in events
+            )
+        )
+        self.assertTrue(
+            any(
+                e["incident_id"] == "inc-op-approve"
+                and e["actor"] == "op_user"
+                and e["action"] == "label_feedback_case"
+                and e["outcome"] == "labelled"
+                for e in events
+            )
+        )
+
+    def test_e2e_demo_signs_in_as_operator_and_uses_bearer_webhook_token(self):
+        fake_login = unittest.mock.Mock(
+            json=lambda: {"access_token": "op-sess-tok", "role": "operator"}
+        )
+        fake_login.raise_for_status = lambda: None
+        with patch.object(e2e_demo.requests, "post", return_value=fake_login) as post:
+            headers = e2e_demo.sign_in_operator(
+                base_url="http://example.test",
+                username="admin",
+                password="secret-password",
+            )
+        self.assertEqual(headers, {"Authorization": "Bearer op-sess-tok"})
+        self.assertEqual(post.call_args.args[0], "http://example.test/auth/login")
+
+        viewer_login = unittest.mock.Mock(
+            json=lambda: {"access_token": "view-tok", "role": "viewer"}
+        )
+        viewer_login.raise_for_status = lambda: None
+        with patch.object(e2e_demo.requests, "post", return_value=viewer_login):
+            with self.assertRaises(SystemExit):
+                e2e_demo.sign_in_operator(
+                    base_url="http://example.test",
+                    username="viewer",
+                    password="secret-password",
+                )
+
+        fake_alert = unittest.mock.Mock(json=lambda: {"incident_ids": ["inc-1"]})
+        fake_alert.raise_for_status = lambda: None
+        with patch.object(e2e_demo.requests, "post", return_value=fake_alert) as post:
+            incident_id = e2e_demo.send_alert(
+                {"status": "firing", "labels": {"model_id": "flowers"}},
+                webhook_token="wh-tok",
+            )
+        self.assertEqual(incident_id, "inc-1")
+        self.assertEqual(
+            post.call_args.kwargs["headers"],
+            {"Authorization": "Bearer wh-tok"},
+        )
+
     def test_dockerignore_and_gitignore_exclude_secrets_dbs_models_images(self):
         project_root = Path(__file__).resolve().parent.parent
         dockerignore = (project_root / ".dockerignore").read_text(encoding="utf-8")
         gitignore = (project_root / ".gitignore").read_text(encoding="utf-8")
+        ci_workflow = (project_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         for pattern in (".env", "*.db", "models/", "data/"):
             self.assertIn(pattern, dockerignore)
         for pattern in (".env", "*.db", "mlflow.db", "*.jpg", "*.png"):
             self.assertIn(pattern, gitignore)
+        self.assertIn("models/test/*", ci_workflow)
+        self.assertIn("docker-smoke:", ci_workflow)
+        self.assertIn("/health/live", ci_workflow)
 
 
 if __name__ == "__main__":

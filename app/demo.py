@@ -11,13 +11,29 @@ load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 API_BASE_URL = os.getenv("MLOPS_API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 API_TOKEN = os.getenv("MLOPS_API_TOKEN", "")
-HEADERS = {"X-API-Token": API_TOKEN}
+WEBHOOK_TOKEN = os.getenv("MLOPS_WEBHOOK_TOKEN", "")
+
+
+def auth_headers() -> dict[str, str]:
+    session_token = st.session_state.get("auth_token")
+    if session_token:
+        return {"Authorization": f"Bearer {session_token}"}
+    if API_TOKEN:
+        return {"X-API-Token": API_TOKEN}
+    return {}
+
+
+def is_operator() -> bool:
+    return bool(
+        st.session_state.get("auth_token")
+        and st.session_state.get("auth_role") == "operator"
+    )
 
 
 def api_get(path: str) -> Any:
     response = requests.get(
         f"{API_BASE_URL}{path}",
-        headers=HEADERS,
+        headers=auth_headers(),
         timeout=10,
     )
     response.raise_for_status()
@@ -27,7 +43,7 @@ def api_get(path: str) -> Any:
 def api_post(path: str, payload: dict | None = None) -> Any:
     response = requests.post(
         f"{API_BASE_URL}{path}",
-        headers=HEADERS,
+        headers=auth_headers(),
         json=payload,
         timeout=30,
     )
@@ -40,6 +56,42 @@ st.title("Agentic MLOps Console")
 st.caption(f"API: {API_BASE_URL}")
 
 with st.sidebar:
+    st.header("Sign in")
+    if st.session_state.get("auth_token"):
+        st.success(
+            f"Signed in as **{st.session_state.get('auth_username')}** "
+            f"(`{st.session_state.get('auth_role')}`)"
+        )
+        if st.button("Sign out"):
+            for key in ("auth_token", "auth_username", "auth_role"):
+                st.session_state.pop(key, None)
+            st.rerun()
+    else:
+        st.caption(
+            "Approving, rejecting, and labelling require a named operator account. "
+            "Create one with `python -m scripts.create_user --username admin --role operator`."
+        )
+        with st.form("login_form"):
+            username = st.text_input("Username")
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Sign in")
+            if submitted:
+                try:
+                    response = requests.post(
+                        f"{API_BASE_URL}/auth/login",
+                        json={"username": username, "password": password},
+                        timeout=10,
+                    )
+                    response.raise_for_status()
+                    session = response.json()
+                    st.session_state["auth_token"] = session["access_token"]
+                    st.session_state["auth_username"] = session["username"]
+                    st.session_state["auth_role"] = session["role"]
+                    st.rerun()
+                except requests.RequestException as exc:
+                    st.error(f"Sign-in failed: {exc}")
+
+    st.divider()
     st.header("Service health")
     if st.button("Refresh health"):
         st.rerun()
@@ -149,10 +201,13 @@ with alerts_tab:
             },
         }
     st.json(alert)
-    if st.button("Send firing alert", disabled=selected_model_id is None):
+    if not WEBHOOK_TOKEN:
+        st.warning("Set `MLOPS_WEBHOOK_TOKEN` in `.env` to send synthetic alerts.")
+    if st.button("Send firing alert", disabled=selected_model_id is None or not WEBHOOK_TOKEN):
         try:
             response = requests.post(
                 f"{API_BASE_URL}/webhook/alertmanager",
+                headers={"Authorization": f"Bearer {WEBHOOK_TOKEN}"},
                 json={"alerts": [alert]},
                 timeout=10,
             )
@@ -163,6 +218,8 @@ with alerts_tab:
 
 with incidents_tab:
     st.subheader("Incident queue")
+    if not is_operator():
+        st.info("Sign in as an operator in the sidebar to approve or reject incidents.")
     try:
         incidents = api_get("/incidents").get("incidents", [])
         if not incidents:
@@ -178,14 +235,22 @@ with incidents_tab:
                 if incident["status"] == "awaiting_approval":
                     approve_col, reject_col = st.columns(2)
                     with approve_col:
-                        if st.button("Approve", key=f"approve-{incident['incident_id']}"):
+                        if st.button(
+                            "Approve",
+                            key=f"approve-{incident['incident_id']}",
+                            disabled=not is_operator(),
+                        ):
                             try:
                                 api_post(f"/webhook/approve/{incident['incident_id']}")
                                 st.rerun()
                             except requests.RequestException as exc:
                                 st.error(f"Approval failed: {exc}")
                     with reject_col:
-                        if st.button("Reject", key=f"reject-{incident['incident_id']}"):
+                        if st.button(
+                            "Reject",
+                            key=f"reject-{incident['incident_id']}",
+                            disabled=not is_operator(),
+                        ):
                             try:
                                 api_post(f"/webhook/reject/{incident['incident_id']}")
                                 st.rerun()
@@ -196,6 +261,8 @@ with incidents_tab:
 
 with feedback_tab:
     st.subheader("Flagged cases")
+    if not is_operator():
+        st.info("Sign in as an operator in the sidebar to label flagged cases.")
     try:
         cases = api_get("/feedback/cases").get("cases", [])
         if not cases:
@@ -212,19 +279,18 @@ with feedback_tab:
                     label = st.text_input(
                         "Reviewer label",
                         key=f"feedback-label-{case['case_id']}",
+                        disabled=not is_operator(),
                     )
                     if st.button(
                         "Save label",
                         key=f"feedback-save-{case['case_id']}",
+                        disabled=not is_operator(),
                     ):
                         try:
-                            response = requests.post(
-                                f"{API_BASE_URL}/feedback/cases/{case['case_id']}/label",
-                                headers=HEADERS,
-                                json={"label": label},
-                                timeout=10,
+                            api_post(
+                                f"/feedback/cases/{case['case_id']}/label",
+                                {"label": label},
                             )
-                            response.raise_for_status()
                             st.success("Label saved and flagged image deleted.")
                             st.rerun()
                         except requests.RequestException as exc:
