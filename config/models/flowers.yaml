@@ -13,7 +13,8 @@ thresholds:
   class_distribution_distance: 0.3
   confidence_drop: 0.15
 reference_set: data/flower_photos
-allowed_actions: []
+allowed_actions:
+  - retrain_candidate
 retraining_method: keras_dense_head
 keep_flagged_images: true
 temperature: 1.0
