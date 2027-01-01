@@ -10,6 +10,7 @@ from mlflow.tracking import MlflowClient
 
 from app.config import (
     CANDIDATE_MODEL_DIRECTORY,
+    DEFAULT_MODEL_ID,
     LORA_RANK,
     MLFLOW_ARTIFACT_DIRECTORY,
     MLFLOW_EXPERIMENT_NAME,
@@ -17,6 +18,7 @@ from app.config import (
     TRAINING_BATCH_SIZE,
     TRAINING_EPOCHS,
 )
+from app.model_config import model_registry
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".gif"}
 
@@ -170,6 +172,18 @@ def train_candidate(
         raise ValueError(
             f"Model '{model_name}' is not allowlisted; expected '{base_model_path.name}'"
         )
+    model_config = model_registry.get(DEFAULT_MODEL_ID)
+    if "retrain_candidate" not in model_config.allowed_actions:
+        raise ValueError(
+            f"Model '{DEFAULT_MODEL_ID}' does not allow candidate retraining"
+        )
+    if model_config.retraining_method != "keras_dense_lora":
+        raise ValueError(
+            f"Unsupported configured retraining method "
+            f"'{model_config.retraining_method}'"
+        )
+    if model_config.model_path.resolve() != base_model_path.resolve():
+        raise ValueError("Base model path does not match the server model config")
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", incident_id):
         raise ValueError("Incident ID contains unsupported characters")
     if not base_model_path.is_file():
@@ -218,9 +232,13 @@ def train_candidate(
 
     experiment_id = _configure_local_mlflow_experiment()
     mlflow.set_experiment(experiment_id=experiment_id)
-    with mlflow.start_run(run_name=f"auto_fix_{incident_id[:8]}"):
+    with mlflow.start_run(
+        run_name=f"auto_fix_{incident_id[:8]}",
+        tags={"model_id": DEFAULT_MODEL_ID},
+    ):
         mlflow.log_params({
             "incident_id": incident_id,
+            "model_id": DEFAULT_MODEL_ID,
             "base_model": str(base_model_path),
             "dataset_directory": str(dataset_directory),
             "class_names": ",".join(class_names),

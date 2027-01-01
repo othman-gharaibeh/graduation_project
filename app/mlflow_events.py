@@ -2,7 +2,7 @@ from typing import Any
 
 from mlflow.tracking import MlflowClient
 
-from app.config import MLFLOW_EXPERIMENT_NAME, MLFLOW_TRACKING_URI
+from app.config import DEFAULT_MODEL_ID, MLFLOW_EXPERIMENT_NAME, MLFLOW_TRACKING_URI
 
 
 def log_incident_event(
@@ -10,6 +10,7 @@ def log_incident_event(
     event_type: str,
     incident_type: str,
     status: str,
+    model_id: str = DEFAULT_MODEL_ID,
 ) -> str:
     client = MlflowClient(tracking_uri=MLFLOW_TRACKING_URI)
     experiment = client.get_experiment_by_name(MLFLOW_EXPERIMENT_NAME)
@@ -26,6 +27,7 @@ def log_incident_event(
             "incident_id": incident_id,
             "incident_type": incident_type or "unknown",
             "incident_status": status,
+            "model_id": model_id,
         },
     )
     client.set_terminated(run.info.run_id, status="FINISHED")

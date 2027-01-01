@@ -8,6 +8,10 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
 MODEL_DIRECTORY = Path(os.getenv("MLOPS_MODEL_DIRECTORY", BASE_DIR / "models"))
+MODEL_CONFIG_DIRECTORY = Path(
+    os.getenv("MLOPS_MODEL_CONFIG_DIRECTORY", BASE_DIR / "config" / "models")
+)
+DEFAULT_MODEL_ID = "fracture"
 LORA_SCRIPT = Path(os.getenv("MLOPS_LORA_SCRIPT", BASE_DIR / "lora_finetune.py"))
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.1")
 MLFLOW_TRACKING_URI = os.getenv(
@@ -19,9 +23,15 @@ MLFLOW_ARTIFACT_DIRECTORY = Path(
 )
 MLFLOW_EXPERIMENT_NAME = "Agentic_MLOps_Remediation_Local"
 INCIDENT_DATABASE = Path(os.getenv("MLOPS_INCIDENT_DATABASE", BASE_DIR / "incidents.db"))
+FEEDBACK_DATABASE = Path(os.getenv("MLOPS_FEEDBACK_DATABASE", BASE_DIR / "feedback.db"))
+FLAGGED_IMAGE_DIRECTORY = Path(
+    os.getenv("MLOPS_FLAGGED_IMAGE_DIRECTORY", BASE_DIR / "data" / "flagged_images")
+)
 CHECKPOINT_DATABASE = Path(os.getenv("MLOPS_CHECKPOINT_DATABASE", BASE_DIR / "checkpoints.db"))
+AUTH_DATABASE = Path(os.getenv("MLOPS_AUTH_DATABASE", BASE_DIR / "auth.db"))
 CONFIDENCE_THRESHOLD = float(os.getenv("MLOPS_CONFIDENCE_THRESHOLD", "0.7"))
 APPROVAL_API_TOKEN = os.getenv("MLOPS_API_TOKEN")
+WEBHOOK_API_TOKEN = os.getenv("MLOPS_WEBHOOK_TOKEN")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 TRAINING_DATA_DIRECTORY = Path(
     os.getenv("MLOPS_TRAINING_DATA_DIRECTORY", MODEL_DIRECTORY / "test")

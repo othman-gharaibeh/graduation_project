@@ -1,0 +1,17 @@
+id: fracture
+model_path: models/fracture_model.keras.zip
+class_names:
+  - Fractured
+  - Non-Fractured
+input_size: [224, 224]
+thresholds:
+  confidence: 0.7
+  class_distribution_distance: 0.3
+  confidence_drop: 0.15
+reference_set: models/test
+allowed_actions: []
+retraining_method: manual
+keep_flagged_images: false
+temperature: 1.0
+adapter: fracture_mobilenet
+embedding_layer: dense

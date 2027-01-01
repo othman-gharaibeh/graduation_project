@@ -1,0 +1,167 @@
+{
+  "starting_model": "C:\\Users\\othma\\Desktop\\copy\\models\\flowers\\candidates\\flower_efficientnetb0_clean_split.keras",
+  "manifest": "data\\flower_photos_split_manifest.json",
+  "splits_used": {
+    "training": 2562,
+    "validation": 363,
+    "frozen_test_used": false
+  },
+  "mlflow_aliases_modified": false,
+  "serving_model_modified": false,
+  "settings": {
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "epochs": 5,
+    "batch_size": 32,
+    "optimizer": "Adam",
+    "learning_rate": 0.0001,
+    "loss": "CategoricalCrossentropy",
+    "dropout_rate": 0.2,
+    "lora_rank": 8
+  },
+  "feature_extraction_seconds": 72.092,
+  "baseline_starting_head_validation": {
+    "accuracy": 0.931129476584022,
+    "per_class_recall": {
+      "daisy": 0.9206349206349206,
+      "dandelion": 0.9662921348314607,
+      "roses": 0.9047619047619048,
+      "sunflowers": 0.9565217391304348,
+      "tulips": 0.8987341772151899
+    }
+  },
+  "runs": [
+    {
+      "method": "plain_head",
+      "seed": 42,
+      "trainable_params": 6405,
+      "training_time_seconds": 2.2542,
+      "val_accuracy": 0.9338842975206612,
+      "per_class_recall": {
+        "daisy": 0.9365079365079365,
+        "dandelion": 0.9550561797752809,
+        "roses": 0.9206349206349206,
+        "sunflowers": 0.9565217391304348,
+        "tulips": 0.8987341772151899
+      },
+      "final_train_accuracy": 0.9445745348930359,
+      "final_val_loss": 0.22654201090335846
+    },
+    {
+      "method": "plain_head",
+      "seed": 43,
+      "trainable_params": 6405,
+      "training_time_seconds": 2.5101,
+      "val_accuracy": 0.9338842975206612,
+      "per_class_recall": {
+        "daisy": 0.9206349206349206,
+        "dandelion": 0.9662921348314607,
+        "roses": 0.9206349206349206,
+        "sunflowers": 0.9565217391304348,
+        "tulips": 0.8987341772151899
+      },
+      "final_train_accuracy": 0.9449648857116699,
+      "final_val_loss": 0.22652116417884827
+    },
+    {
+      "method": "plain_head",
+      "seed": 44,
+      "trainable_params": 6405,
+      "training_time_seconds": 2.4169,
+      "val_accuracy": 0.9366391184573003,
+      "per_class_recall": {
+        "daisy": 0.9365079365079365,
+        "dandelion": 0.9662921348314607,
+        "roses": 0.9206349206349206,
+        "sunflowers": 0.9565217391304348,
+        "tulips": 0.8987341772151899
+      },
+      "final_train_accuracy": 0.9445745348930359,
+      "final_val_loss": 0.22714094817638397
+    },
+    {
+      "method": "lora",
+      "seed": 42,
+      "trainable_params": 10285,
+      "training_time_seconds": 2.4302,
+      "val_accuracy": 0.9338842975206612,
+      "per_class_recall": {
+        "daisy": 0.9206349206349206,
+        "dandelion": 0.9662921348314607,
+        "roses": 0.9206349206349206,
+        "sunflowers": 0.9565217391304348,
+        "tulips": 0.8987341772151899
+      },
+      "final_train_accuracy": 0.9383294582366943,
+      "final_val_loss": 0.2397671788930893
+    },
+    {
+      "method": "lora",
+      "seed": 43,
+      "trainable_params": 10285,
+      "training_time_seconds": 2.623,
+      "val_accuracy": 0.931129476584022,
+      "per_class_recall": {
+        "daisy": 0.9206349206349206,
+        "dandelion": 0.9662921348314607,
+        "roses": 0.9047619047619048,
+        "sunflowers": 0.9565217391304348,
+        "tulips": 0.8987341772151899
+      },
+      "final_train_accuracy": 0.9402810335159302,
+      "final_val_loss": 0.2400428056716919
+    },
+    {
+      "method": "lora",
+      "seed": 44,
+      "trainable_params": 10285,
+      "training_time_seconds": 2.5272,
+      "val_accuracy": 0.931129476584022,
+      "per_class_recall": {
+        "daisy": 0.9206349206349206,
+        "dandelion": 0.9662921348314607,
+        "roses": 0.9047619047619048,
+        "sunflowers": 0.9565217391304348,
+        "tulips": 0.8987341772151899
+      },
+      "final_train_accuracy": 0.9391100406646729,
+      "final_val_loss": 0.23976001143455505
+    }
+  ],
+  "summary": {
+    "plain_head": {
+      "trainable_params": 6405,
+      "mean_val_accuracy": 0.9348025711662076,
+      "std_val_accuracy": 0.0012986350435014778,
+      "mean_training_time_seconds": 2.3937333333333335,
+      "std_training_time_seconds": 0.10574725633425305,
+      "mean_per_class_recall": {
+        "daisy": 0.9312169312169312,
+        "dandelion": 0.9625468164794008,
+        "roses": 0.9206349206349206,
+        "sunflowers": 0.9565217391304349,
+        "tulips": 0.8987341772151899
+      }
+    },
+    "lora": {
+      "trainable_params": 10285,
+      "mean_val_accuracy": 0.9320477502295684,
+      "std_val_accuracy": 0.0012986350435014776,
+      "mean_training_time_seconds": 2.5268,
+      "std_training_time_seconds": 0.07871077859268495,
+      "mean_per_class_recall": {
+        "daisy": 0.9206349206349206,
+        "dandelion": 0.9662921348314607,
+        "roses": 0.9100529100529101,
+        "sunflowers": 0.9565217391304349,
+        "tulips": 0.8987341772151899
+      }
+    }
+  },
+  "mean_accuracy_diff_percentage_points_lora_minus_plain": -0.2755,
+  "selected_method": "plain_head",
+  "selection_reason": "Mean validation accuracy differs by -0.28 pp (< 2.00 pp); selecting plain head retraining because it is simpler."
+}
