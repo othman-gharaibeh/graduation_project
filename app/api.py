@@ -7,6 +7,7 @@ import urllib.error
 import urllib.request
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from fastapi import (
@@ -40,7 +41,8 @@ from app.config import (
     OLLAMA_MODEL,
 )
 from app.incidents import IncidentStore
-from app.inference import predict_image_for_model
+from app.inference import embed_image_for_model, predict_image_for_model
+from app.calibration import TemperatureCalibration
 from app.mlflow_events import list_mlflow_runs, log_incident_event
 from app.model_config import UnknownModelError, model_registry
 from app.monitoring import PredictionMonitor
@@ -448,6 +450,25 @@ async def infer_image(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=f"Could not infer image: {exc}") from exc
 
+    temperature = float(getattr(model_config, "temperature", 1.0))
+    if temperature != 1.0:
+        calibration = TemperatureCalibration(temperature)
+        calibrated_values = calibration.calibrate(
+            list(class_probabilities.values())
+        )
+        class_probabilities = {
+            class_name: calibrated_values[index]
+            for index, class_name in enumerate(class_probabilities)
+        }
+    try:
+        embedding = await asyncio.to_thread(
+            embed_image_for_model,
+            image_bytes,
+            model_id,
+        )
+    except (ValueError, RuntimeError):
+        embedding = None
+
     label = max(class_probabilities, key=class_probabilities.__getitem__)
     confidence = class_probabilities[label]
     probability_non_fractured = class_probabilities.get("Non-Fractured")
@@ -474,7 +495,27 @@ async def infer_image(
             MONITORING_CONFIDENCE_DROP_THRESHOLD,
         ),
         probabilities=class_probabilities,
+        embedding=embedding,
     )
+    embedding_drift_status = None
+    if embedding is not None:
+        recent_embeddings = prediction_monitor.get_recent_embeddings(
+            model_id,
+            model_version,
+            prediction_monitor.window_size,
+        )
+        embedding_drift_status = prediction_monitor.score_embedding_drift(
+            model_id,
+            model_version,
+            recent_embeddings,
+            consecutive_windows_required=2,
+        )
+        if embedding_drift_status["drift_detected"]:
+            monitoring_status["drift_detected"] = True
+            monitoring_status["drift_reasons"] = [
+                "embedding_reference_drift",
+            ]
+        monitoring_status["embedding_drift"] = embedding_drift_status
     incident_id = None
     confidence_threshold = thresholds["confidence"]
     low_confidence = confidence < confidence_threshold
@@ -487,12 +528,41 @@ async def infer_image(
         )
     )
     if low_confidence or drift_alert:
-        incident_id = str(uuid.uuid4())
         alert_name = (
             "model_output_drift"
             if drift_alert
             else "low_image_confidence"
         )
+        if low_confidence and not drift_alert:
+            now = datetime.now(timezone.utc)
+            window_start = now.replace(
+                minute=0,
+                second=0,
+                microsecond=0,
+            ).isoformat()
+            existing = incident_store.get_low_confidence_for_window(
+                model_id,
+                window_start,
+            )
+            incident_id = (
+                existing["incident_id"] if existing is not None else str(uuid.uuid4())
+            )
+            if existing is not None:
+                return {
+                    "model_id": model_id,
+                    "model_version": model_version,
+                    "predicted_class": label,
+                    "confidence": confidence,
+                    "class_probabilities": class_probabilities,
+                    "probability_non_fractured": probability_non_fractured,
+                    "confidence_threshold": confidence_threshold,
+                    "incident_id": incident_id,
+                    "incident_emitted": False,
+                    "incident_grouped": True,
+                    "monitoring": monitoring_status,
+                }
+        else:
+            incident_id = str(uuid.uuid4())
         reasons = monitoring_status["drift_reasons"]
         alert = {
             "status": "firing",

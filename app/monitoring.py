@@ -83,6 +83,45 @@ class PredictionMonitor:
                     ON prediction_events (model_id, model_version, event_id)
                     """
                 )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS embedding_events (
+                        event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        model_id TEXT NOT NULL,
+                        model_version TEXT NOT NULL,
+                        embedding_json TEXT NOT NULL,
+                        recorded_at TEXT NOT NULL
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_embedding_events_identity
+                    ON embedding_events (model_id, model_version, event_id)
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS reference_embeddings (
+                        model_id TEXT NOT NULL,
+                        model_version TEXT NOT NULL,
+                        embedding_json TEXT NOT NULL,
+                        PRIMARY KEY (model_id, model_version)
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS embedding_drift_state (
+                        model_id TEXT NOT NULL,
+                        model_version TEXT NOT NULL,
+                        consecutive_windows INTEGER NOT NULL DEFAULT 0,
+                        clean_auc_threshold REAL,
+                        last_drift_auc REAL,
+                        PRIMARY KEY (model_id, model_version)
+                    )
+                    """
+                )
 
                 connection.execute(
                     """
@@ -155,6 +194,7 @@ class PredictionMonitor:
         class_distribution_threshold: float | None = None,
         confidence_drop_threshold: float | None = None,
         probabilities: dict[str, float] | None = None,
+        embedding: list[float] | None = None,
     ) -> dict[str, Any]:
         effective_window_size = self.window_size if window_size is None else window_size
         self._validate_parameters(
@@ -186,6 +226,27 @@ class PredictionMonitor:
                     json.dumps(probabilities or {}),
                 ),
             )
+            if embedding is not None:
+                if not embedding or not all(
+                    isinstance(value, (int, float)) and
+                    value == value and
+                    abs(float(value)) != float("inf")
+                    for value in embedding
+                ):
+                    raise ValueError("Embedding must contain finite numeric values")
+                connection.execute(
+                    """
+                    INSERT INTO embedding_events (
+                        model_id, model_version, embedding_json, recorded_at
+                    ) VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        model_id,
+                        model_version,
+                        json.dumps([float(value) for value in embedding]),
+                        _utc_now().isoformat(),
+                    ),
+                )
             connection.commit()
             return self._snapshot(
                 connection,
@@ -223,6 +284,262 @@ class PredictionMonitor:
                 class_distribution_threshold,
                 confidence_drop_threshold,
             )
+
+    def set_reference_embeddings(
+        self,
+        model_id: str,
+        model_version: str,
+        embeddings: list[list[float]],
+    ) -> dict[str, Any]:
+        if len(embeddings) < 10:
+            raise ValueError("Approved reference set needs at least 10 embeddings")
+        serialized = []
+        dimension = len(embeddings[0])
+        if dimension == 0:
+            raise ValueError("Embeddings cannot be empty")
+        for embedding in embeddings:
+            if len(embedding) != dimension:
+                raise ValueError("Reference embeddings must share one dimension")
+            if not all(
+                isinstance(value, (int, float))
+                and value == value
+                and abs(float(value)) != float("inf")
+                for value in embedding
+            ):
+                raise ValueError("Reference embeddings must contain finite values")
+            serialized.append([float(value) for value in embedding])
+
+        with self._lock, closing(self._connect()) as connection:
+            connection.execute(
+                """
+                INSERT INTO reference_embeddings (
+                    model_id, model_version, embedding_json
+                ) VALUES (?, ?, ?)
+                ON CONFLICT(model_id, model_version)
+                DO UPDATE SET embedding_json = excluded.embedding_json
+                """,
+                (model_id, model_version, json.dumps(serialized)),
+            )
+            threshold = self._clean_vs_clean_auc_threshold(serialized)
+            connection.execute(
+                """
+                INSERT INTO embedding_drift_state (
+                    model_id, model_version, consecutive_windows,
+                    clean_auc_threshold, last_drift_auc
+                ) VALUES (?, ?, 0, ?, NULL)
+                ON CONFLICT(model_id, model_version)
+                DO UPDATE SET
+                    consecutive_windows = 0,
+                    clean_auc_threshold = excluded.clean_auc_threshold,
+                    last_drift_auc = NULL
+                """,
+                (model_id, model_version, threshold),
+            )
+            connection.commit()
+        return {
+            "model_id": model_id,
+            "model_version": model_version,
+            "reference_embedding_count": len(serialized),
+            "embedding_dimension": dimension,
+            "clean_auc_threshold": threshold,
+        }
+
+    def _clean_vs_clean_auc_threshold(
+        self,
+        reference_embeddings: list[list[float]],
+    ) -> float:
+        import numpy as np
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.model_selection import StratifiedKFold, cross_val_score
+
+        values = np.asarray(reference_embeddings, dtype=float)
+        if len(values) < 20:
+            raise ValueError("Clean-vs-clean calibration needs at least 20 embeddings")
+        clean_scores = []
+        rng = np.random.default_rng(42)
+        for _ in range(20):
+            permutation = rng.permutation(len(values))
+            split_at = len(values) // 2
+            combined = np.vstack(
+                (
+                    values[permutation[:split_at]],
+                    values[permutation[split_at:]],
+                )
+            )
+            labels = np.concatenate(
+                (
+                    np.zeros(split_at, dtype=int),
+                    np.ones(len(values) - split_at, dtype=int),
+                )
+            )
+            splitter = StratifiedKFold(
+                n_splits=5,
+                shuffle=True,
+                random_state=42,
+            )
+            scores = cross_val_score(
+                LogisticRegression(max_iter=1000),
+                combined,
+                labels,
+                cv=splitter,
+                scoring="roc_auc",
+            )
+            clean_scores.extend(scores.tolist())
+        if not clean_scores:
+            return 0.5
+        mean = float(np.mean(clean_scores))
+        std = float(np.std(clean_scores))
+        return min(1.0, max(0.5, mean + 2.0 * std))
+
+    def score_embedding_drift(
+        self,
+        model_id: str,
+        model_version: str,
+        recent_embeddings: list[list[float]],
+        consecutive_windows_required: int = 2,
+    ) -> dict[str, Any]:
+        if consecutive_windows_required < 1:
+            raise ValueError("consecutive_windows_required must be at least 1")
+        with self._lock, closing(self._connect()) as connection:
+            row = connection.execute(
+                """
+                SELECT embedding_json
+                FROM reference_embeddings
+                WHERE model_id = ? AND model_version = ?
+                """,
+                (model_id, model_version),
+            ).fetchone()
+            if row is None:
+                return {
+                    "model_id": model_id,
+                    "model_version": model_version,
+                    "drift_detected": False,
+                    "drift_auc": None,
+                    "clean_auc_threshold": None,
+                    "consecutive_windows": 0,
+                    "status": "reference_not_approved",
+                }
+            reference = json.loads(row["embedding_json"])
+            if len(reference) < 10 or len(recent_embeddings) < 10:
+                return {
+                    "model_id": model_id,
+                    "model_version": model_version,
+                    "drift_detected": False,
+                    "drift_auc": None,
+                    "clean_auc_threshold": None,
+                    "consecutive_windows": 0,
+                    "status": "collecting_embeddings",
+                }
+            drift_auc = self._reference_vs_recent_auc(reference, recent_embeddings)
+            state_row = connection.execute(
+                """
+                SELECT consecutive_windows, clean_auc_threshold
+                FROM embedding_drift_state
+                WHERE model_id = ? AND model_version = ?
+                """,
+                (model_id, model_version),
+            ).fetchone()
+            threshold = (
+                float(state_row["clean_auc_threshold"])
+                if state_row and state_row["clean_auc_threshold"] is not None
+                else 0.5
+            )
+            consecutive = (
+                int(state_row["consecutive_windows"])
+                if state_row
+                else 0
+            )
+            if drift_auc >= threshold:
+                consecutive += 1
+            else:
+                consecutive = 0
+            drift_detected = consecutive >= consecutive_windows_required
+            connection.execute(
+                """
+                INSERT INTO embedding_drift_state (
+                    model_id, model_version, consecutive_windows,
+                    clean_auc_threshold, last_drift_auc
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(model_id, model_version)
+                DO UPDATE SET
+                    consecutive_windows = excluded.consecutive_windows,
+                    clean_auc_threshold = excluded.clean_auc_threshold,
+                    last_drift_auc = excluded.last_drift_auc
+                """,
+                (
+                    model_id,
+                    model_version,
+                    consecutive,
+                    threshold,
+                    drift_auc,
+                ),
+            )
+            connection.commit()
+            return {
+                "model_id": model_id,
+                "model_version": model_version,
+                "drift_detected": drift_detected,
+                "drift_auc": drift_auc,
+                "clean_auc_threshold": threshold,
+                "consecutive_windows": consecutive,
+                "status": "drift_detected" if drift_detected else "monitoring",
+            }
+
+    def get_recent_embeddings(
+        self,
+        model_id: str,
+        model_version: str,
+        limit: int,
+    ) -> list[list[float]]:
+        with self._lock, closing(self._connect()) as connection:
+            rows = connection.execute(
+                """
+                SELECT embedding_json
+                FROM embedding_events
+                WHERE model_id = ? AND model_version = ?
+                ORDER BY event_id DESC
+                LIMIT ?
+                """,
+                (model_id, model_version, limit),
+            ).fetchall()
+        embeddings = []
+        for row in rows:
+            embedding = json.loads(row["embedding_json"])
+            if isinstance(embedding, list):
+                embeddings.append(embedding)
+        return list(reversed(embeddings))
+
+    @staticmethod
+    def _reference_vs_recent_auc(
+        reference_embeddings: list[list[float]],
+        recent_embeddings: list[list[float]],
+    ) -> float:
+        import numpy as np
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.model_selection import cross_val_score
+
+        reference = np.asarray(reference_embeddings, dtype=float)
+        recent = np.asarray(recent_embeddings, dtype=float)
+        if reference.shape[1:] != recent.shape[1:]:
+            raise ValueError("Reference and recent embedding dimensions differ")
+        combined = np.vstack((reference, recent))
+        labels = np.concatenate(
+            (
+                np.zeros(len(reference), dtype=int),
+                np.ones(len(recent), dtype=int),
+            )
+        )
+        folds = min(5, len(reference), len(recent))
+        if folds < 2:
+            raise ValueError("Drift scoring needs at least two samples per class")
+        scores = cross_val_score(
+            LogisticRegression(max_iter=1000),
+            combined,
+            labels,
+            cv=folds,
+            scoring="roc_auc",
+        )
+        return float(np.mean(scores))
 
     def claim_drift_alert(
         self,

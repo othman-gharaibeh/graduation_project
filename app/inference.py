@@ -60,3 +60,14 @@ def predict_image_for_model(
             f"Model '{model_id}' returned a probability vector with the wrong size"
         )
     return dict(zip(config.class_names, probabilities))
+
+
+def embed_image_for_model(
+    image_bytes: bytes,
+    model_id: str,
+    registry: ModelRegistry = model_registry,
+) -> list[float]:
+    config = registry.get(model_id)
+    adapter = registry.get_adapter(model_id)
+    preprocessed = adapter.preprocess(image_bytes)
+    return adapter.embed(preprocessed)

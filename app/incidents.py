@@ -209,6 +209,37 @@ class IncidentStore:
             ).fetchall()
         return [self._serialize(row) for row in rows]
 
+    def get_low_confidence_for_window(
+        self,
+        model_id: str,
+        window_start: str,
+    ) -> Optional[Dict[str, Any]]:
+        with self._lock, closing(self._connect()) as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM incidents
+                WHERE model_id = ?
+                  AND created_at >= ?
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (
+                    model_id,
+                    window_start,
+                ),
+            ).fetchone()
+            if row is None:
+                return None
+            incident = self._serialize(row)
+        payload = incident["alert_payload"]
+        labels = payload.get("labels", {}) if isinstance(payload, dict) else {}
+        if (
+            isinstance(labels, dict)
+            and labels.get("alertname") == "low_image_confidence"
+        ):
+            return incident
+        return None
+
     @staticmethod
     def _serialize(row: sqlite3.Row) -> Dict[str, Any]:
         model_id = row["model_id"] or DEFAULT_MODEL_ID

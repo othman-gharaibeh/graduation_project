@@ -6,6 +6,47 @@ from tests.test_support import isolated_directory
 
 
 class PredictionMonitorTests(unittest.TestCase):
+    def test_embedding_reference_and_consecutive_drift(self):
+        with isolated_directory() as directory:
+            monitor = PredictionMonitor(
+                directory / "monitoring.db",
+                window_size=10,
+            )
+            clean_reference = [
+                [float(index), 1.0] for index in range(10)
+            ] + [
+                [float(index) + 20.0, 1.0] for index in range(10)
+            ]
+            result = monitor.set_reference_embeddings(
+                "flowers",
+                "flowers-v1",
+                clean_reference,
+            )
+            self.assertGreaterEqual(
+                result["clean_auc_threshold"],
+                0.5,
+            )
+
+            drifted = [
+                [1000.0 + float(index), 100.0]
+                for index in range(10)
+            ]
+            first = monitor.score_embedding_drift(
+                "flowers",
+                "flowers-v1",
+                drifted,
+                consecutive_windows_required=2,
+            )
+            second = monitor.score_embedding_drift(
+                "flowers",
+                "flowers-v1",
+                drifted,
+                consecutive_windows_required=2,
+            )
+            self.assertGreaterEqual(first["drift_auc"], 0.5)
+            self.assertFalse(first["drift_detected"])
+            self.assertTrue(second["drift_detected"])
+
     def test_compares_new_window_to_baseline_and_rate_limits_alerts(self):
         with isolated_directory() as directory:
             monitor = PredictionMonitor(

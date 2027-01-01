@@ -7,6 +7,32 @@ from tests.test_support import isolated_directory
 
 
 class IncidentStoreTests(unittest.TestCase):
+    def test_groups_low_confidence_by_model_and_hour(self):
+        with isolated_directory() as directory:
+            store = IncidentStore(directory / "incidents.db")
+            payload = {
+                "labels": {
+                    "model_id": "flowers",
+                    "alertname": "low_image_confidence",
+                }
+            }
+            store.create(
+                "low-flowers",
+                payload,
+                model_id="flowers",
+            )
+            found = store.get_low_confidence_for_window(
+                "flowers",
+                "2020-01-01T00:00:00+00:00",
+            )
+            self.assertIsNotNone(found)
+            self.assertEqual(found["incident_id"], "low-flowers")
+
+            not_found = store.get_low_confidence_for_window(
+                "fracture",
+                "2020-01-01T00:00:00+00:00",
+            )
+            self.assertIsNone(not_found)
     def test_create_get_update_and_list(self):
         with isolated_directory() as directory:
             store = IncidentStore(directory / "incidents.db")
