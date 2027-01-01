@@ -72,6 +72,21 @@ image-feature drift. The model-specific confidence and drift thresholds are
 in the YAML config. The existing `MLOPS_MODEL_VERSION` setting continues to
 override the fracture model version.
 
+Stage 2 replaces the first-window model-output baseline with an approved
+reference set per model. `python -m scripts.build_reference_embeddings --model-id <id>`
+stores embeddings only (no images) and calibrates a clean-vs-clean drift
+threshold using cross-validated logistic-regression ROC AUC. Runtime predictions
+store embeddings alongside the existing metadata, separate by
+`(model_id, model_version)`. Input drift requires several consecutive drift
+windows before it becomes an incident. Low-confidence predictions are grouped
+by model and hourly time window.
+
+Use `python -m scripts.calibrate_temperature --model-id <id> --validation-set <path>`
+to fit temperature scaling on validation logits and update the model YAML.
+Use `python -m scripts.evaluate_detection --model-id <id> --limit 20` for an
+offline blurred/darkened/wrong-type report. This script is deterministic and
+does not download data or train a model.
+
 Use `GET /monitoring/status?model_id=flowers` with `X-API-Token` or select a
 model in the console's **Model monitoring** tab to inspect counts, windows,
 and drift statistics. Firing alerts receive a `model_id` label; missing IDs

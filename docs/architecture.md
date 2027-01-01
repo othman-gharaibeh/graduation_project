@@ -30,6 +30,15 @@ windows are compared for class mix and mean-confidence changes. Only
 prediction metadata is stored. This output-level monitor is not image-feature
 drift detection and does not measure accuracy.
 
+Stage 2 adds embedding storage and approved reference sets. A reference set
+is built from model embeddings and marked approved outside the prediction
+baseline. Logistic regression separates reference embeddings from recent
+embedding windows and reports cross-validated ROC AUC; a clean-vs-clean
+calibration set establishes the alert threshold. A threshold crossing must
+persist for multiple windows before an embedding-drift incident is created.
+Low-confidence alerts are grouped per model and time window. Confidence
+probabilities can be temperature-scaled using validation logits.
+
 The webhook accepts only firing alerts, validates their model ID, and defaults
 missing IDs to `fracture` for compatibility. The workflow analyzes the alert
 and pauses before remediation. An authenticated operator can approve or reject
