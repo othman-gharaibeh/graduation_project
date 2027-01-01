@@ -161,5 +161,38 @@ independent test set (289 exact hash overlaps across reconstructed splits),
 and fracture retraining is disabled. MLflow logs to the local SQLite tracker
 and stores run artifacts under `mlartifacts/local_runs` by default.
 
+## Models, auth, and webhook tokens (Stage 5)
+
+Model binaries are excluded from Git (`.gitignore`) and Docker images
+(`.dockerignore`):
+
+- **Flowers model (active ML target):** prepare the clean split with
+  `python -m scripts.prepare_flowers_split` (downloads TensorFlow's
+  `flower_photos` dataset under `data/flower_photos/` and verifies hashes
+  against `data/flower_photos_split_manifest.json`), train the clean candidate
+  with `python -m scripts.train_flowers_split`, and evaluate/promote manually
+  with `python -m scripts.promote_flowers --candidate <path> [--promote]`.
+- **Fracture demo model (pipeline demo only, retraining disabled):** place the
+  provided `fracture_model.keras.zip` locally at `models/fracture_model.keras.zip`.
+  Do not commit model files to Git.
+
+**Webhook token:** `POST /webhook/alertmanager` requires `MLOPS_WEBHOOK_TOKEN`
+(returns `503` if unset, `401` if invalid). Send it as Alertmanager-compatible
+`Authorization: Bearer <MLOPS_WEBHOOK_TOKEN>` or `X-Webhook-Token: <MLOPS_WEBHOOK_TOKEN>`.
+Do not reuse `MLOPS_API_TOKEN`.
+
+**Named operator accounts:** Approvals, rejections, and feedback labelling
+require a **named `operator` session** (the shared `X-API-Token` is read-only
+`viewer` access and receives `403` on write actions). Create the first operator
+account locally (prompts securely; stores only a salted `scrypt` hash in
+`auth.db`):
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.create_user --username admin --role operator
+```
+
+Then sign in via `POST /auth/login` with `{"username": "admin", "password": "..."}`
+to receive a bearer session token (`Authorization: Bearer <access_token>`).
+
 Routing-service restarts are intentionally manual. The application does not
 execute LLM-generated shell commands.

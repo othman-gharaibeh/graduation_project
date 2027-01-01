@@ -7,6 +7,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 import app.api as api
+from app.auth import AuthStore
 from app.incidents import IncidentStore
 from app.feedback import FeedbackStore
 from app.monitoring import PredictionMonitor
@@ -38,10 +39,27 @@ class IncidentApiTests(unittest.TestCase):
         api.mlops_graph = create_mlops_graph(
             self.temp_directory / "checkpoints.db"
         )
+        self.original_auth_store = api.auth_store
+        api.auth_store = AuthStore(self.temp_directory / "auth.db")
+        api.auth_store.create_user("test-operator", "operator-pass-123", "operator")
         self.token_patch = patch.object(api, "APPROVAL_API_TOKEN", "test-token")
+        self.webhook_token_patch = patch.object(
+            api,
+            "WEBHOOK_API_TOKEN",
+            "test-webhook-token",
+        )
         self.token_patch.start()
+        self.webhook_token_patch.start()
         self.client = TestClient(api.app)
         self.client.__enter__()
+        login = self.client.post(
+            "/auth/login",
+            json={"username": "test-operator", "password": "operator-pass-123"},
+        )
+        self.operator_headers = {
+            "Authorization": f"Bearer {login.json()['access_token']}"
+        }
+        self.webhook_headers = {"Authorization": "Bearer test-webhook-token"}
 
     def tearDown(self):
         self.client.__exit__(None, None, None)
@@ -49,6 +67,8 @@ class IncidentApiTests(unittest.TestCase):
         api.prediction_monitor = self.original_monitor
         api.feedback_store = self.original_feedback_store
         api.mlops_graph = self.original_graph
+        api.auth_store = self.original_auth_store
+        self.webhook_token_patch.stop()
         self.token_patch.stop()
         self.temp_context.__exit__(None, None, None)
 
@@ -71,9 +91,16 @@ class IncidentApiTests(unittest.TestCase):
         )
         self.assertEqual(unauthorized.status_code, 401)
 
-        authorized = self.client.post(
+        shared_token_forbidden = self.client.post(
             f"/feedback/cases/{case['case_id']}/label",
             headers={"X-API-Token": "test-token"},
+            json={"label": "daisy"},
+        )
+        self.assertEqual(shared_token_forbidden.status_code, 403)
+
+        authorized = self.client.post(
+            f"/feedback/cases/{case['case_id']}/label",
+            headers=self.operator_headers,
             json={"label": "daisy"},
         )
         self.assertEqual(authorized.status_code, 200)
@@ -83,7 +110,7 @@ class IncidentApiTests(unittest.TestCase):
     def test_approval_rejects_unknown_incident(self):
         response = self.client.post(
             "/webhook/approve/missing",
-            headers={"X-API-Token": "test-token"},
+            headers=self.operator_headers,
         )
         self.assertEqual(response.status_code, 404)
 
@@ -97,7 +124,7 @@ class IncidentApiTests(unittest.TestCase):
         with patch("app.api.log_incident_event", return_value="mlflow-run"):
             response = self.client.post(
                 "/webhook/reject/incident-reject",
-                headers={"X-API-Token": "test-token"},
+                headers=self.operator_headers,
             )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "Remediation rejected")
@@ -108,7 +135,7 @@ class IncidentApiTests(unittest.TestCase):
 
         approval = self.client.post(
             "/webhook/approve/incident-reject",
-            headers={"X-API-Token": "test-token"},
+            headers=self.operator_headers,
         )
         self.assertEqual(approval.status_code, 409)
 
@@ -220,6 +247,7 @@ class IncidentApiTests(unittest.TestCase):
         before = api.incident_store.list_all()
         response = self.client.post(
             "/webhook/alertmanager",
+            headers=self.webhook_headers,
             json={
                 "alerts": [
                     {

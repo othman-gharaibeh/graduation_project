@@ -276,8 +276,9 @@ async def alertmanager_webhook(
     request: Request,
     background_tasks: BackgroundTasks,
     x_webhook_token: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
 ):
-    require_webhook_token(x_webhook_token)
+    require_webhook_token(x_webhook_token, authorization)
     payload = await request.json()
     if not isinstance(payload, dict) or not isinstance(payload.get("alerts"), list):
         raise HTTPException(status_code=422, detail="Alert payload must contain an alerts list")
@@ -347,11 +348,22 @@ async def alertmanager_webhook(
     }
 
 
-def require_webhook_token(token: Optional[str]) -> None:
+def require_webhook_token(
+    x_webhook_token: Optional[str],
+    authorization: Optional[str] = None,
+) -> None:
     if not WEBHOOK_API_TOKEN:
-        return
-    if token is None or not hmac.compare_digest(
-        token.encode("utf-8"),
+        raise HTTPException(
+            status_code=503,
+            detail="Webhook is disabled until MLOPS_WEBHOOK_TOKEN is configured",
+        )
+    candidate: Optional[str] = None
+    if authorization and authorization.lower().startswith("bearer "):
+        candidate = authorization[7:].strip()
+    elif x_webhook_token is not None:
+        candidate = x_webhook_token
+    if candidate is None or not hmac.compare_digest(
+        candidate.encode("utf-8"),
         WEBHOOK_API_TOKEN.encode("utf-8"),
     ):
         raise HTTPException(status_code=401, detail="Invalid or missing webhook token")
@@ -374,6 +386,7 @@ def require_auth(
     x_api_token: Optional[str],
     authorization: Optional[str],
     required_role: Optional[str] = None,
+    allow_shared_token: bool = True,
 ) -> dict[str, str]:
     actor_info: Optional[dict[str, str]] = None
     if authorization and authorization.lower().startswith("bearer "):
@@ -384,14 +397,17 @@ def require_auth(
         actor_info = {"actor": session["username"], "role": session["role"]}
     elif x_api_token is not None:
         require_api_token(x_api_token)
-        actor_info = {"actor": "api-token", "role": "operator"}
-    else:
-        if not APPROVAL_API_TOKEN:
+        if not allow_shared_token:
             raise HTTPException(
-                status_code=503,
-                detail="Incident API is disabled until MLOPS_API_TOKEN is configured",
+                status_code=403,
+                detail="Named operator session is required for this action",
             )
-        raise HTTPException(status_code=401, detail="Invalid or missing API token")
+        actor_info = {"actor": "api-token", "role": "viewer"}
+    else:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing authentication token",
+        )
 
     if required_role == "operator" and actor_info["role"] != "operator":
         raise HTTPException(
@@ -433,7 +449,12 @@ async def approve_remediation(
     x_api_token: Optional[str] = Header(default=None),
     authorization: Optional[str] = Header(default=None),
 ):
-    actor_info = require_auth(x_api_token, authorization, required_role="operator")
+    actor_info = require_auth(
+        x_api_token,
+        authorization,
+        required_role="operator",
+        allow_shared_token=False,
+    )
     incident = incident_store.get(incident_id)
     if incident is None:
         auth_store.record_audit_event(
@@ -483,7 +504,12 @@ async def reject_remediation(
     x_api_token: Optional[str] = Header(default=None),
     authorization: Optional[str] = Header(default=None),
 ):
-    actor_info = require_auth(x_api_token, authorization, required_role="operator")
+    actor_info = require_auth(
+        x_api_token,
+        authorization,
+        required_role="operator",
+        allow_shared_token=False,
+    )
     incident = incident_store.get(incident_id)
     if incident is None:
         auth_store.record_audit_event(
@@ -580,7 +606,12 @@ async def label_feedback_case(
     x_api_token: Optional[str] = Header(default=None),
     authorization: Optional[str] = Header(default=None),
 ):
-    actor_info = require_auth(x_api_token, authorization, required_role="operator")
+    actor_info = require_auth(
+        x_api_token,
+        authorization,
+        required_role="operator",
+        allow_shared_token=False,
+    )
     body = await request.json()
     label = body.get("label") if isinstance(body, dict) else None
     if not isinstance(label, str):

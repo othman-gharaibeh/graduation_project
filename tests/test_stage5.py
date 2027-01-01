@@ -8,13 +8,9 @@ from fastapi.testclient import TestClient
 import app.api as api
 import app.mlflow_events as mlflow_events
 from app.auth import AuthStore, hash_password, verify_password
+from app.diagnosis_agent import DiagnosisExplanation
 from app.incidents import IncidentStore
-from app.workflow import (
-    MonitoringExtraction,
-    RemediationPlan,
-    RootCauseExtraction,
-    create_mlops_graph,
-)
+from app.workflow import create_mlops_graph
 from tests.test_support import isolated_directory
 
 
@@ -108,6 +104,14 @@ class Stage5ApiSecurityTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
+    def test_webhook_returns_503_when_token_unset(self):
+        with patch.object(api, "WEBHOOK_API_TOKEN", None):
+            response = self.client.post(
+                "/webhook/alertmanager",
+                json={"alerts": [{"status": "firing", "labels": {"model_id": "flowers"}}]},
+            )
+        self.assertEqual(response.status_code, 503)
+
     def test_separate_webhook_token_and_alert_deduplication(self):
         payload = {
             "alerts": [{
@@ -125,30 +129,31 @@ class Stage5ApiSecurityTests(unittest.TestCase):
         self.assertEqual(
             self.client.post(
                 "/webhook/alertmanager",
-                headers={"X-Webhook-Token": "approval-token-secret"},
+                headers={"Authorization": "Bearer approval-token-secret"},
                 json=payload,
             ).status_code,
             401,
         )
 
         with (
-            patch("app.workflow.monitoring_chain") as m_chain,
-            patch("app.workflow.rca_chain") as r_chain,
-            patch("app.workflow.remediation_chain") as rem_chain,
+            patch(
+                "app.workflow.context_collector",
+                return_value={
+                    "prediction_stats": {"window_count": 5},
+                    "model_history": {"allowed_actions": ["retrain_candidate"]},
+                    "reference_comparison": {"consecutive_drift_windows": 0},
+                    "past_incidents": [],
+                },
+            ),
+            patch("app.workflow.explanation_chain") as explainer,
         ):
-            m_chain.invoke.return_value = MonitoringExtraction(
-                incident_type="data_drift",
-                severity="warning",
+            explainer.invoke.return_value = DiagnosisExplanation(
+                explanation="Insufficient sample window; marked unknown."
             )
-            r_chain.invoke.return_value = RootCauseExtraction(
-                root_cause_summary="test",
-                recommended_action="manual",
-            )
-            rem_chain.invoke.return_value = RemediationPlan(action_name="manual")
 
             first = self.client.post(
                 "/webhook/alertmanager",
-                headers={"X-Webhook-Token": "webhook-token-secret"},
+                headers={"Authorization": "Bearer webhook-token-secret"},
                 json=payload,
             )
             second = self.client.post(
@@ -163,6 +168,44 @@ class Stage5ApiSecurityTests(unittest.TestCase):
         self.assertEqual(second.json()["incident_ids"], [first_id])
         self.assertEqual(second.json()["deduplicated_incident_ids"], [first_id])
         self.assertEqual(len(api.incident_store.list_all()), 1)
+
+    def test_shared_api_token_cannot_approve_reject_or_label(self):
+        api.incident_store.create(
+            "inc-shared-token",
+            {"labels": {"alertname": "drift", "model_id": "flowers"}},
+            {"incident_type": "data_drift"},
+            model_id="flowers",
+        )
+        api.incident_store.update("inc-shared-token", "awaiting_approval")
+        shared_headers = {"X-API-Token": "approval-token-secret"}
+
+        # Shared token is read-only viewer
+        self.assertEqual(
+            self.client.get("/incidents", headers=shared_headers).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/webhook/approve/inc-shared-token",
+                headers=shared_headers,
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/webhook/reject/inc-shared-token",
+                headers=shared_headers,
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/feedback/cases/any-case/label",
+                headers=shared_headers,
+                json={"label": "daisy"},
+            ).status_code,
+            403,
+        )
 
     def test_roles_and_approval_audit_log(self):
         viewer_headers = self._login("view_user", "viewer-pass-123")

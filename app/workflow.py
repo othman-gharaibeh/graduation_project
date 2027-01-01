@@ -1,31 +1,38 @@
-import json
 import logging
 import sqlite3
 from pathlib import Path
-from typing import Any, Dict, Optional, TypedDict
+from typing import Any, Callable, Dict, Optional, TypedDict
 
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_ollama import ChatOllama
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel, Field
 
 from app.config import (
     CHECKPOINT_DATABASE,
     DEFAULT_MODEL_ID,
+    INCIDENT_DATABASE,
     LORA_SCRIPT,
-    OLLAMA_BASE_URL,
-    OLLAMA_MODEL,
 )
-from app.model_metadata import build_model_context
+from app.diagnosis_agent import (
+    DiagnosisResult,
+    RETRAINABLE_CAUSES,
+    build_explanation_chain,
+    diagnose_with_rules_and_explanation,
+    enforce_diagnosis_policy,
+)
+from app.diagnosis_baseline import diagnose_with_rules
+from app.diagnosis_tools import collect_diagnosis_context
+from app.incidents import IncidentStore
 from app.model_config import model_registry
+from app.monitoring import PredictionMonitor
 from app.remediation import execute_allowlisted_action
 
 
 logger = logging.getLogger(__name__)
 
+VALID_SEVERITIES = frozenset({"critical", "warning", "info"})
 
-class IncidentState(TypedDict):
+
+class IncidentState(TypedDict, total=False):
     incident_id: str
     model_id: str
     alert_payload: Dict[str, Any]
@@ -33,54 +40,30 @@ class IncidentState(TypedDict):
     severity: str
     root_cause: Optional[str]
     remediation_plan: Optional[str]
+    evidence: Optional[list[str]]
+    explanation: Optional[str]
+    explanation_status: Optional[str]
+    decision_source: Optional[str]
+    tool_evidence: Optional[Dict[str, Any]]
     deployment_approved: bool
     current_status: str
 
 
-class MonitoringExtraction(BaseModel):
-    incident_type: str = Field(description="The core issue, e.g., 'data_drift', 'latency_spike'")
-    severity: str = Field(description="The severity level: 'critical', 'warning', or 'info'")
+# Explanation-only chain; never receives raw alert text and never decides cause/action.
+explanation_chain = build_explanation_chain()
 
 
-class RootCauseExtraction(BaseModel):
-    root_cause_summary: str
-    recommended_action: str
+def _default_context_collector(model_id: str) -> dict[str, Any]:
+    monitor = PredictionMonitor(INCIDENT_DATABASE) if INCIDENT_DATABASE.is_file() else None
+    store = IncidentStore(INCIDENT_DATABASE) if INCIDENT_DATABASE.is_file() else None
+    return collect_diagnosis_context(
+        model_id,
+        monitor=monitor,
+        incident_store=store,
+    )
 
 
-class RemediationPlan(BaseModel):
-    action_name: str
-
-
-llm = ChatOllama(
-    model=OLLAMA_MODEL,
-    base_url=OLLAMA_BASE_URL,
-    temperature=0,
-    verbose=True,
-)
-
-monitoring_chain = (
-    ChatPromptTemplate.from_messages([
-        ("system", "You are an expert SRE / MLOps Monitoring Agent. Parse the Prometheus payload and extract the incident type and severity."),
-        ("human", "Alert Payload:\n{payload}"),
-    ])
-    | llm.with_structured_output(MonitoringExtraction)
-)
-
-rca_chain = (
-    ChatPromptTemplate.from_messages([
-        ("system", "You are an expert ML model root-cause analyst. Base conclusions only on the alert payload and saved-model metadata. Describe evidence gaps, and never claim weights caused an issue without evidence."),
-        ("human", "Incident Type: {incident_type}\n\nAlert Payload:\n{alert_payload}\n\nSaved Model Metadata:\n{model_metadata}"),
-    ])
-    | llm.with_structured_output(RootCauseExtraction)
-)
-
-remediation_chain = (
-    ChatPromptTemplate.from_messages([
-        ("system", "You are an MLOps remediation planner. Choose only a server-provided action name. Never generate commands, scripts, paths, or shell text. Return 'manual' when no listed action is suitable."),
-        ("human", "Incident: {incident_type}\nIncident ID: {incident_id}\nModel ID: {model_id}\nAllowed actions: {allowed_actions}\nRoot Cause: {root_cause}\nRecommendation: {recommended_action}"),
-    ])
-    | llm.with_structured_output(RemediationPlan)
-)
+context_collector: Callable[[str], dict[str, Any]] = _default_context_collector
 
 
 def _model_id(state: IncidentState) -> str:
@@ -96,50 +79,71 @@ def _model_id(state: IncidentState) -> str:
     return model_id
 
 
+def _safe_severity(alert_payload: dict[str, Any]) -> str:
+    labels = alert_payload.get("labels", {}) if isinstance(alert_payload, dict) else {}
+    raw = labels.get("severity") if isinstance(labels, dict) else None
+    if isinstance(raw, str) and raw.lower() in VALID_SEVERITIES:
+        return raw.lower()
+    return "warning"
+
+
 def monitoring_agent(state: IncidentState) -> IncidentState:
     incident_id = state.get("incident_id")
     model_id = _model_id(state)
-    logger.info("Ollama request: monitoring analysis (incident=%s)", incident_id)
-    result = monitoring_chain.invoke({
-        "payload": json.dumps(state.get("alert_payload", {}), indent=2)
-    })
+    tool_evidence = context_collector(model_id)
+    rule_result = diagnose_with_rules(tool_evidence, model_id)
+    severity = _safe_severity(state.get("alert_payload", {}))
     logger.info(
-        "Ollama response: monitoring analysis (incident=%s, type=%s, severity=%s)",
+        "Rule monitoring analysis (incident=%s, model=%s, cause=%s, severity=%s)",
         incident_id,
-        result.incident_type,
-        result.severity,
+        model_id,
+        rule_result.cause,
+        severity,
     )
     return {
         "model_id": model_id,
-        "incident_type": result.incident_type,
-        "severity": result.severity,
+        "incident_type": rule_result.cause,
+        "severity": severity,
+        "tool_evidence": tool_evidence,
+        "decision_source": "rules",
         "current_status": "analyzing",
     }
 
 
 def root_cause_analyst(state: IncidentState) -> IncidentState:
-    alert_payload = state.get("alert_payload", {})
     incident_id = state.get("incident_id")
     model_id = _model_id(state)
-    logger.info("Ollama request: root-cause analysis (incident=%s)", incident_id)
-    result = rca_chain.invoke({
-        "incident_type": state.get("incident_type") or "unknown",
-        "alert_payload": json.dumps(alert_payload, indent=2),
-        "model_metadata": build_model_context(
-            alert_payload,
-            model_registry.get(model_id).model_path.parent,
-        ),
-    })
+    tool_evidence = state.get("tool_evidence")
+    if tool_evidence is None:
+        tool_evidence = context_collector(model_id)
+
+    diagnosis = diagnose_with_rules_and_explanation(
+        model_id,
+        tool_evidence,
+        explainer_chain=explanation_chain,
+    )
+    summary = (
+        diagnosis.explanation
+        if diagnosis.explanation is not None
+        else f"Rule diagnosis: {diagnosis.cause} ({'; '.join(diagnosis.evidence)})"
+    )
     logger.info(
-        "Ollama response: root-cause analysis (incident=%s, summary=%s, recommendation=%s)",
+        "Rule diagnosis complete (incident=%s, cause=%s, action=%s, explanation_status=%s)",
         incident_id,
-        result.root_cause_summary,
-        result.recommended_action,
+        diagnosis.cause,
+        diagnosis.action,
+        diagnosis.explanation_status,
     )
     return {
         "model_id": model_id,
-        "root_cause": result.root_cause_summary,
-        "remediation_plan": result.recommended_action,
+        "incident_type": diagnosis.cause,
+        "root_cause": summary,
+        "remediation_plan": diagnosis.action,
+        "evidence": diagnosis.evidence,
+        "explanation": diagnosis.explanation,
+        "explanation_status": diagnosis.explanation_status,
+        "decision_source": "rules",
+        "tool_evidence": tool_evidence,
         "current_status": "diagnosis_complete",
     }
 
@@ -148,23 +152,33 @@ def remediation_agent(state: IncidentState) -> IncidentState:
     incident_id = state.get("incident_id")
     model_id = _model_id(state)
     model_config = model_registry.get(model_id)
-    logger.info("Ollama request: remediation plan (incident=%s)", incident_id)
-    result = remediation_chain.invoke({
-        "incident_type": state.get("incident_type"),
-        "incident_id": state.get("incident_id"),
-        "model_id": model_id,
-        "allowed_actions": sorted(model_config.allowed_actions),
-        "root_cause": state.get("root_cause"),
-        "recommended_action": state.get("remediation_plan"),
-    })
+    cause = state.get("incident_type") or "unknown"
+    requested_action = state.get("remediation_plan") or "manual"
+
+    if cause not in RETRAINABLE_CAUSES or requested_action != "retrain_candidate":
+        action_name = "manual"
+    else:
+        enforced = enforce_diagnosis_policy(
+            DiagnosisResult(
+                evidence=list(state.get("evidence") or ["rule decision"]),
+                cause=cause,
+                action="retrain_candidate",
+                confidence=1.0,
+            ),
+            model_id,
+            model_config.allowed_actions,
+        )
+        action_name = enforced.action
+
     logger.info(
-        "Ollama response: remediation plan (incident=%s, action=%s)",
+        "Rule remediation execution (incident=%s, cause=%s, action=%s)",
         incident_id,
-        result.action_name,
+        cause,
+        action_name,
     )
-    if state.get("incident_type") == "data_drift":
+    if action_name == "retrain_candidate" and cause in RETRAINABLE_CAUSES:
         execution = execute_allowlisted_action(
-            result.action_name,
+            action_name,
             incident_id,
             model_config,
             LORA_SCRIPT,
@@ -178,7 +192,8 @@ def remediation_agent(state: IncidentState) -> IncidentState:
         status = "manual_action_required"
     return {
         "model_id": model_id,
-        "remediation_plan": result.action_name,
+        "remediation_plan": action_name,
+        "decision_source": "rules",
         "current_status": status,
     }
 
@@ -204,4 +219,3 @@ def create_mlops_graph(checkpoint_database: Path = CHECKPOINT_DATABASE):
 
 
 mlops_graph = create_mlops_graph()
-
