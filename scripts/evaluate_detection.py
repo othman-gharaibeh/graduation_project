@@ -5,12 +5,23 @@ import random
 from pathlib import Path
 
 import tensorflow as tf
+from dataclasses import replace
 
 from app.image_quality import measure_image_quality
+from app.model_adapters import create_model_adapter
 from app.model_config import model_registry
+from app.monitoring import PredictionMonitor
 
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".gif"}
+
+
+def _cross_source_for_model(model_id: str) -> Path:
+    if model_id == "fracture":
+        return Path("data/flower_photos")
+    if model_id == "flowers":
+        return Path("models/test")
+    raise ValueError(f"Unknown model id '{model_id}'")
 
 
 def _partition_images(
@@ -128,6 +139,14 @@ def main() -> int:
         raise SystemExit("--trials must be at least 100")
 
     config = model_registry.get(args.model_id)
+    target_config = config
+    if (
+        config.id == "flowers"
+        and config.candidate_model_path is not None
+        and config.candidate_model_path.is_file()
+    ):
+        target_config = replace(config, model_path=config.candidate_model_path)
+    target_adapter = create_model_adapter(target_config)
     reference, threshold, test = _partition_images(
         config.reference_set,
     )
@@ -178,6 +197,14 @@ def main() -> int:
     )
     threshold_brightness = brightness_sorted[low_tail_index]
     threshold_sharpness = sharpness_sorted[low_tail_index]
+
+    reference_embeddings = []
+    for path in reference:
+        preprocessed = target_adapter.preprocess(path.read_bytes())
+        reference_embeddings.append(target_adapter.embed(preprocessed))
+    clean_threshold = PredictionMonitor._clean_vs_clean_auc_threshold(
+        reference_embeddings
+    )
 
     selected_margin = 1.0
     false_alarm = 1.0
@@ -241,6 +268,86 @@ def main() -> int:
             ),
         }
 
+    cross_source = _cross_source_for_model(args.model_id)
+    cross_images = [
+        path
+        for path in cross_source.rglob("*")
+        if path.is_file()
+        and path.suffix.casefold() in IMAGE_EXTENSIONS
+    ]
+    if len(cross_images) < args.window_size:
+        raise SystemExit(
+            f"Cross-domain source has only {len(cross_images)} images"
+        )
+
+    def evaluate_valid_cross_domain() -> dict[str, float]:
+        detections_without_rule = 0
+        detections_with_rule = 0
+        streak = 0
+        for trial in range(args.trials):
+            rng = random.Random(
+                int(
+                    hashlib.sha256(
+                        f"cross:{args.model_id}:{trial}".encode()
+                    ).hexdigest()[:8],
+                    16,
+                )
+            )
+            window_paths = rng.choices(
+                cross_images,
+                k=args.window_size,
+            )
+            recent_embeddings = []
+            for path in window_paths:
+                preprocessed = target_adapter.preprocess(path.read_bytes())
+                recent_embeddings.append(target_adapter.embed(preprocessed))
+            drift_auc = PredictionMonitor._reference_vs_recent_auc(
+                reference_embeddings,
+                recent_embeddings,
+            )
+            triggered = drift_auc >= clean_threshold
+            if triggered:
+                detections_without_rule += 1
+            streak = streak + 1 if triggered else 0
+            if streak >= 2:
+                detections_with_rule += 1
+        return {
+            "without_consecutive_rule": (
+                detections_without_rule / args.trials
+            ),
+            "with_consecutive_rule": (
+                detections_with_rule / args.trials
+            ),
+            "clean_vs_clean_auc_threshold": clean_threshold,
+        }
+
+    def evaluate_invalid_bytes() -> dict[str, float]:
+        detections_without_rule = 0
+        detections_with_rule = 0
+        streak = 0
+        for trial in range(args.trials):
+            window = _window_quality(
+                test,
+                "wrong_type",
+                "strong",
+                args.window_size,
+                trial,
+            )
+            triggered = window_trigger(window)
+            if triggered:
+                detections_without_rule += 1
+            streak = streak + 1 if triggered else 0
+            if streak >= 2:
+                detections_with_rule += 1
+        return {
+            "without_consecutive_rule": (
+                detections_without_rule / args.trials
+            ),
+            "with_consecutive_rule": (
+                detections_with_rule / args.trials
+            ),
+        }
+
     report = {
         "model_id": args.model_id,
         "window_size": args.window_size,
@@ -258,23 +365,29 @@ def main() -> int:
         "corruption": {
             "blurred": {"mild": "3x3", "medium": "7x7", "strong": "15x15"},
             "darkened": {"mild": "80%", "medium": "55%", "strong": "25%"},
-            "wrong_type": {"mild": "N/A", "medium": "N/A", "strong": "invalid bytes"},
         },
+        "valid_cross_domain_wrong_type": {},
+        "invalid_bytes_input_validation": {},
         "corruption_applied_before_preprocessing": True,
         "temperature_calibration": "off",
     }
-    for condition in ("blurred", "darkened", "wrong_type"):
-        strengths = (
-            ("mild", "medium", "strong")
-            if condition != "wrong_type"
-            else ("strong",)
-        )
+    for condition in ("blurred", "darkened"):
+        strengths = ("mild", "medium", "strong")
         report["conditions"][condition] = {}
         for strength in strengths:
             report["conditions"][condition][strength] = evaluate_condition(
                 condition,
                 strength,
             )
+    cross_label = (
+        "flower_photos_to_fracture"
+        if args.model_id == "fracture"
+        else "fracture_xrays_to_flowers"
+    )
+    report["valid_cross_domain_wrong_type"][cross_label] = (
+        evaluate_valid_cross_domain()
+    )
+    report["invalid_bytes_input_validation"] = evaluate_invalid_bytes()
 
     clean_test = sum(
         window_trigger(

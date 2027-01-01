@@ -86,7 +86,10 @@ to fit temperature scaling on validation logits and update the model YAML.
 Use `python -m scripts.evaluate_detection --model-id <id> --window-size 20 --trials 100`
 for an offline blurred/darkened/wrong-type report. Corruption is applied before
 preprocessing. The script uses separate reference, threshold-tuning, and final
-test partitions and does not download data or train a model.
+test partitions and does not download data or train a model. It additionally
+runs 100 valid-image cross-domain windows: Flowers photos against fracture,
+and fracture X-rays against Flowers. Invalid bytes remain a separate input-
+validation test, and thresholds are not retuned from cross-domain windows.
 
 Use `GET /monitoring/status?model_id=flowers` with `X-API-Token` or select a
 model in the console's **Model monitoring** tab to inspect counts, windows,

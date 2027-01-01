@@ -398,8 +398,8 @@ class PredictionMonitor:
             "clean_auc_threshold": threshold,
         }
 
+    @staticmethod
     def _clean_vs_clean_auc_threshold(
-        self,
         reference_embeddings: list[list[float]],
     ) -> float:
         import numpy as np
